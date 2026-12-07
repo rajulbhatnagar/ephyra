@@ -212,27 +212,21 @@ mod sites {
 impl fmt::Display for WorkerFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (request, served) = (self.request, self.served);
-        let history = || {
-            format!(
-                "after answering {served} request{} since it started",
-                if served == 1 { "" } else { "s" }
-            )
-        };
+        let at = format!(
+            "on request {request}, after answering {served} request{} since it started",
+            if served == 1 { "" } else { "s" }
+        );
         match &self.kind {
-            FailureKind::Crashed { exit } => {
-                write!(f, "worker {exit} on request {request}, {}", history())?;
-            },
+            FailureKind::Crashed { exit } => write!(f, "worker {exit} {at}")?,
             FailureKind::TimedOut { after } => {
                 write!(
                     f,
-                    "worker timed out on request {request}: no reply within {}, {}; its \
-                     process group was killed",
-                    millis(*after),
-                    history()
+                    "worker timed out {at}: no reply within {}, so its process group was killed",
+                    millis(*after)
                 )?;
             },
             FailureKind::Protocol { detail } => {
-                write!(f, "worker protocol error on request {request}: {detail}, {}", history())?;
+                write!(f, "worker broke the protocol {at}: {detail}")?;
             },
             FailureKind::Spawn(error) => write!(f, "worker did not start: {error}")?,
         }
@@ -241,7 +235,8 @@ impl fmt::Display for WorkerFailure {
         }
         write!(f, "\n  stderr (last {} of {} bytes):", self.stderr.kept, self.stderr.total)?;
         // Each line behind a gutter, so worker output cannot pass for report lines.
-        for line in self.stderr.text.split('\n') {
+        let text = self.stderr.text.strip_suffix('\n').unwrap_or(&self.stderr.text);
+        for line in text.split('\n') {
             write!(f, "\n    | {line}")?;
         }
         Ok(())
@@ -285,7 +280,10 @@ pub fn escape(bytes: &[u8]) -> String {
 /// bidirectional marks, embeddings, overrides and isolates, line and paragraph
 /// separators, and the byte order mark.
 fn is_format(c: char) -> bool {
-    matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+    )
 }
 
 /// A bounded excerpt of a line a worker wrote, for a protocol error.

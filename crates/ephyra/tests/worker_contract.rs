@@ -164,7 +164,8 @@ mod contract {
         let seed = seed.unwrap_or(0x5eed_0003_u64);
         let started = Instant::now();
         println!("worker_contract: seed {seed}");
-        let tests: [(&str, fn(u64)); 7] = [
+        type Test = (&'static str, fn(u64));
+        let tests: [Test; 7] = [
             ("a worker failure is reported as exactly what the worker did", scripts),
             ("every kind of failure has a panic site of its own", distinct_sites),
             ("a worker that dies on start is reported by the process asked", dies_on_start),
@@ -248,7 +249,10 @@ mod contract {
         let mut out = String::new();
         for chunk in bytes.utf8_chunks() {
             for c in chunk.valid().chars() {
-                let invisible = matches!(c as u32, 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2069 | 0xfeff);
+                let invisible = matches!(
+                    c as u32,
+                    0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2069 | 0xfeff
+                );
                 if c == '\n' || c == '\t' {
                     out.push(c);
                 } else if c == '\\' {
@@ -534,7 +538,9 @@ mod contract {
         match (result, expected) {
             (Ok(got), Expect::Reply(want)) if got == want => return Ok(()),
             (Ok(got), _) => return wrong(format!("replied {got}, expected {expected:?}")),
-            (Err(f), Expect::Reply(_)) => return wrong(format!("failed: {f}, expected {expected:?}")),
+            (Err(f), Expect::Reply(_)) => {
+                return wrong(format!("failed: {f}, expected {expected:?}"));
+            },
             (Err(f), _) => {
                 let matches = match (&f.kind, expected) {
                     (FailureKind::Crashed { exit }, Expect::Crashed(want)) => {
@@ -547,7 +553,9 @@ mod contract {
                         exit == *want
                     },
                     (FailureKind::TimedOut { after }, Expect::TimedOut(want)) => after == want,
-                    (FailureKind::Protocol { detail }, Expect::Protocol(want)) => detail.contains(want),
+                    (FailureKind::Protocol { detail }, Expect::Protocol(want)) => {
+                        detail.contains(want)
+                    },
                     _ => false,
                 };
                 if !matches {
@@ -580,7 +588,8 @@ mod contract {
         if let Ok(text) = fs::read_to_string(&record) {
             let mut parts = text.split_whitespace().map(|p| p.parse::<u64>().unwrap());
             let (pid, start) = (parts.next().unwrap(), parts.next().unwrap());
-            wait_until_gone(pid as u32, start).map_err(|why| format!("step {i}: grandchild {why}"))?;
+            wait_until_gone(pid as u32, start)
+                .map_err(|why| format!("step {i}: grandchild {why}"))?;
         }
         Ok(())
     }
@@ -591,14 +600,16 @@ mod contract {
     fn check_message(f: &WorkerFailure) -> Result<(), String> {
         let message = f.to_string();
         let first = message.lines().next().unwrap_or_default();
-        if !first.contains(&format!("request {}", f.request)) || !first.contains("after answering") {
+        let names_request = first.contains(&format!("request {}", f.request));
+        if !names_request || !first.contains("after answering") {
             return Err(format!("message {first:?} does not name the request and history"));
         }
         if message.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
             return Err(format!("message has control characters: {message:?}"));
         }
         for line in message.lines().skip(1) {
-            if !(line.starts_with("    | ") || line.starts_with("  stderr (last ")) && !line.is_empty() {
+            let gutter = line.starts_with("    | ") || line.starts_with("  stderr (last ");
+            if !gutter && !line.is_empty() {
                 return Err(format!("message line {line:?} is outside the gutter"));
             }
         }
@@ -681,11 +692,13 @@ mod contract {
                 match action {
                     Action::Grandchild(then) => {
                         let record = PathBuf::from(format!("gc-{id}"));
-                        Command::new(std::env::current_exe().unwrap())
+                        // Never waited for: the worker's process group dies with it.
+                        let grandchild = Command::new(std::env::current_exe().unwrap())
                             .args(["--grandchild"])
                             .arg(&record)
                             .spawn()
                             .unwrap();
+                        std::mem::forget(grandchild);
                         let deadline = Instant::now() + Duration::from_secs(5);
                         while !record.exists() && Instant::now() < deadline {
                             std::thread::sleep(Duration::from_millis(1));
@@ -699,14 +712,19 @@ mod contract {
                         out.write_all(reply(json!(v)).as_bytes()).unwrap();
                     },
                     Action::Text => out.write_all(reply(json!("text")).as_bytes()).unwrap(),
-                    Action::Echo => out.write_all(reply(request["input"].clone()).as_bytes()).unwrap(),
-                    Action::Seed => out.write_all(reply(request["seed"].clone()).as_bytes()).unwrap(),
+                    Action::Echo => {
+                        out.write_all(reply(request["input"].clone()).as_bytes()).unwrap();
+                    },
+                    Action::Seed => {
+                        out.write_all(reply(request["seed"].clone()).as_bytes()).unwrap();
+                    },
                     Action::Deadline => {
                         out.write_all(reply(request["deadline_ms"].clone()).as_bytes()).unwrap();
                     },
                     Action::Env => {
-                        let mut keys: Vec<String> =
-                            std::env::vars_os().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+                        let mut keys: Vec<String> = std::env::vars_os()
+                            .map(|(k, _)| k.to_string_lossy().into_owned())
+                            .collect();
                         keys.sort();
                         out.write_all(reply(json!(keys)).as_bytes()).unwrap();
                     },
@@ -753,10 +771,11 @@ mod contract {
         }
     }
 
+    /// Never reply, for long enough: a helper exits by itself after two minutes, so a
+    /// broken driver that fails to kill it does not leave it running for good.
     fn hang() -> ! {
-        loop {
-            std::thread::sleep(Duration::from_secs(3600));
-        }
+        std::thread::sleep(Duration::from_secs(120));
+        std::process::exit(4)
     }
 
     /// Increment the counter in `path`; its new value.
@@ -785,7 +804,8 @@ mod contract {
     /// waits on the hanging call until the test kills it.
     fn hanging_parent(dir: &Path) -> ! {
         let mut w = Worker::spawn(spec(dir).timeout(Duration::from_secs(30))).unwrap();
-        let _: Value = w.call(&Step { stderr: Vec::new(), action: Action::Reply(0), wait: false }).unwrap();
+        let ready = Step { stderr: Vec::new(), action: Action::Reply(0), wait: false };
+        let _: Value = w.call(&ready).unwrap();
         let pid = w.pid().unwrap();
         let (_, start) = proc_stat(pid).unwrap();
         println!("{pid} {start}");
@@ -831,7 +851,8 @@ mod contract {
         let mut messages = Vec::new();
         for (name, f) in failures {
             let expected = f.to_string();
-            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.fail())).unwrap_err();
+            let payload =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.fail())).unwrap_err();
             let message = payload.downcast_ref::<String>().cloned().unwrap_or_default();
             assert_eq!(message, expected, "{name}");
             messages.push(name);
@@ -921,7 +942,8 @@ mod contract {
         // A stopped worker starts again at the next call.
         let mut w = Worker::spawn(spec(dir.path())).unwrap();
         w.recycle();
-        let got: i64 = w.call(&Step { stderr: Vec::new(), action: Action::Reply(5), wait: false }).unwrap();
+        let five = Step { stderr: Vec::new(), action: Action::Reply(5), wait: false };
+        let got: i64 = w.call(&five).unwrap();
         assert_eq!((got, w.stats().spawns), (5, 2));
         // No record outlives its worker.
         drop(w);
@@ -933,11 +955,12 @@ mod contract {
     /// `HashMap`'s order; a `HashSet`'s order does change it.
     fn seeds(seed: u64) {
         let config = Config::default().seed(seed).tests(200).no_regressions();
-        let entries = gens::vec((gens::string_len(gens::ascii_char(), 0..=4), gens::int(-9i64..=9)));
+        let key = gens::string_len(gens::ascii_char(), 0..=4);
+        let entries = gens::vec((key, gens::int(-9i64..=9)));
         check(&config, entries, |entries| {
             // One map's entries, inserted in two orders into maps with their own hash keys.
-            let entries: Vec<(String, i64)> =
-                entries.into_iter().collect::<std::collections::BTreeMap<_, _>>().into_iter().collect();
+            let unique: std::collections::BTreeMap<_, _> = entries.into_iter().collect();
+            let entries: Vec<(String, i64)> = unique.into_iter().collect();
             let forward: HashMap<String, i64> = entries.iter().cloned().collect();
             let backward: HashMap<String, i64> = entries.iter().rev().cloned().collect();
             seed_of(&forward).unwrap() == seed_of(&backward).unwrap()
@@ -964,7 +987,8 @@ mod contract {
         let dir = tempfile::tempdir().unwrap();
         let mut w = Worker::spawn(spec(dir.path())).unwrap();
         let kinds = gens::vec(gens::int(0u8..=3)).len(1..=6);
-        let config = Config::default().seed(seed).tests(100).no_regressions().name("worker_shrinks");
+        let config =
+            Config::default().seed(seed).tests(100).no_regressions().name("worker_shrinks");
         let report = check(&config, kinds, move |codes| {
             for code in codes {
                 let action = match code {
@@ -981,7 +1005,10 @@ mod contract {
         let first = original.iter().find(|&&c| c >= 2).copied().unwrap();
         let message = failure.message.clone().unwrap_or_default();
         let want = if first == 2 { "was killed by SIGSEGV" } else { "exited with code 3" };
-        assert!(message.contains(want), "original {original:?} shrank to a different failure: {report}");
+        assert!(
+            message.contains(want),
+            "original {original:?} shrank to a different failure: {report}"
+        );
         let shrunk = failure.counterexample();
         assert!(!failure.flaky, "{report}");
         let shrunk: Vec<u8> = serde_json::from_str(&shrunk.debug).unwrap();

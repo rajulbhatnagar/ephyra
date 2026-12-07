@@ -653,10 +653,9 @@ fn write_request(out: &mut Vec<u8>, id: u64, input: &Value, limit: Duration) {
     let mut canonical = Vec::new();
     write_canonical(&mut canonical, input);
     let deadline = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
-    out.extend_from_slice(
-        format!("{{\"id\":{id},\"seed\":{},\"deadline_ms\":{deadline},\"input\":", fnv1a(&canonical))
-            .as_bytes(),
-    );
+    let seed = fnv1a(&canonical);
+    let head = format!("{{\"id\":{id},\"seed\":{seed},\"deadline_ms\":{deadline},\"input\":");
+    out.extend_from_slice(head.as_bytes());
     out.extend_from_slice(&canonical);
     out.extend_from_slice(b"}\n");
 }
@@ -701,7 +700,8 @@ fn write_canonical(out: &mut Vec<u8>, value: &Value) {
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+    let (offset, prime) = (0xcbf2_9ce4_8422_2325, 0x100_0000_01b3);
+    bytes.iter().fold(offset, |h, &b| (h ^ u64::from(b)).wrapping_mul(prime))
 }
 
 /// The output of a reply to request `id`, or what is wrong with it.
@@ -782,7 +782,12 @@ impl Live {
 
     /// Write `request`, then read one reply line, within `limit`. A reply that arrived
     /// wins over the exit that followed it.
-    fn transact(&mut self, request: &[u8], limit: Duration, max: usize) -> Result<Vec<u8>, FailureKind> {
+    fn transact(
+        &mut self,
+        request: &[u8],
+        limit: Duration,
+        max: usize,
+    ) -> Result<Vec<u8>, FailureKind> {
         let deadline = Instant::now() + limit;
         let mut written = 0;
         let mut broken_stdin = false;
@@ -990,7 +995,9 @@ impl Live {
         let exit = loop {
             match sys::exited(self.pid) {
                 Ok(Some(exit)) => break Some(exit),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(1)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                },
                 Ok(None) => break None,
                 Err(_) => break Some(Exit::Unknown),
             }
@@ -1047,7 +1054,8 @@ mod tests {
             keys
         };
         assert_eq!(keys(Env::clear()), ["PATH"]);
-        assert_eq!(keys(Env::clear().pass(["LANG", "MISSING"]).set("A", "1")), ["A", "LANG", "PATH"]);
+        let passed = Env::clear().pass(["LANG", "MISSING"]).set("A", "1");
+        assert_eq!(keys(passed), ["A", "LANG", "PATH"]);
         assert_eq!(keys(Env::inherit().remove(["SECRET"])), ["LANG", "PATH"]);
         let set = Env::clear().set("PATH", "/mine").resolve(parent());
         assert_eq!(set, [(OsString::from("PATH"), OsString::from("/mine"))]);
@@ -1062,7 +1070,10 @@ mod tests {
         write_request(&mut line, 7, &serde_json::to_value(&a).unwrap(), Duration::from_secs(2));
         let text = String::from_utf8(line).unwrap();
         let seed = seed_of(&a).unwrap();
-        assert_eq!(text, format!("{{\"id\":7,\"seed\":{seed},\"deadline_ms\":2000,\"input\":{{\"a\":2,\"b\":1}}}}\n"));
+        let expected = format!(
+            "{{\"id\":7,\"seed\":{seed},\"deadline_ms\":2000,\"input\":{{\"a\":2,\"b\":1}}}}\n"
+        );
+        assert_eq!(text, expected);
         let value: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
         assert_eq!(seed_of(&value).unwrap(), seed);
         assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);

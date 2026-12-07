@@ -60,6 +60,8 @@ fn settings(paths: &[&Path]) -> insta::Settings {
     settings.add_filter(r#""slowest": "(?:[^"\\]|\\.)*""#, r#""slowest": "[input]""#);
     settings.add_filter(r"\n  warning \[slow_generation\][^\n]*", "");
     settings.add_filter(r"reports/(main|planted)\.rs:\d+:\d+", "reports/$1.rs:[L:C]");
+    // A worker failure panics from the driver's site for its kind.
+    settings.add_filter(r"src/worker/failure\.rs:\d+:\d+", "src/worker/failure.rs:[L:C]");
     settings.add_filter(r#""line": \d+,(\s*)"column": \d+"#, r#""line": "[L]",$1"column": "[C]""#);
     settings.add_filter(r#"\{\s*"secs": \d+,\s*"nanos": \d+\s*\}"#, r#""[duration]""#);
     settings.add_filter(r#""created": \d+"#, r#""created": "[time]""#);
@@ -368,5 +370,58 @@ mod instrumented {
             !planted::classify(x).is_empty()
         });
         snapshot("instrumented_suspects", &report, &[]);
+    }
+}
+
+/// What a worker failure reads like: a crash, a timeout and a protocol error, from a
+/// `/bin/sh` worker. Each message names the request, the worker's history and the
+/// escaped tail of its stderr.
+#[cfg(all(feature = "worker", target_os = "linux"))]
+mod worker_reports {
+    use std::time::Duration;
+
+    use ephyra::worker::{
+        Worker,
+        WorkerSpec,
+    };
+
+    use super::*;
+
+    fn sh(script: &str) -> Worker {
+        let spec = WorkerSpec::new("/bin/sh")
+            .args(["-c", script])
+            .timeout(Duration::from_millis(300))
+            .startup_timeout(Duration::ZERO)
+            .state_dir(None);
+        Worker::spawn(spec).expect("/bin/sh starts")
+    }
+
+    #[test]
+    fn worker_crash() {
+        // SIGTERM, which dumps no core, so the report is the same on every machine.
+        let mut w =
+            sh(r#"read line; printf 'about to crash, \033[31mred\033[0m\n' >&2; kill -TERM $$"#);
+        let report = check(&base("worker_crash"), gens::int(0u8..=9), move |x| {
+            let _: u8 = w.call(&x).unwrap_or_else(|f| f.fail());
+        });
+        snapshot("worker_crash", &report, &[]);
+    }
+
+    #[test]
+    fn worker_timeout() {
+        let mut w = sh(r#"read line; echo 'thinking...' >&2; exec sleep 30"#);
+        let report = check(&base("worker_timeout"), gens::bool(), move |x| {
+            let _: bool = w.call(&x).unwrap_or_else(|f| f.fail());
+        });
+        snapshot("worker_timeout", &report, &[]);
+    }
+
+    #[test]
+    fn worker_protocol() {
+        let mut w = sh(r#"while read line; do echo 'not json'; done"#);
+        let report = check(&base("worker_protocol"), gens::int(0u8..=9), move |x| {
+            let _: u8 = w.call(&x).unwrap_or_else(|f| f.fail());
+        });
+        snapshot("worker_protocol", &report, &[]);
     }
 }

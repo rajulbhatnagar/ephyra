@@ -77,7 +77,8 @@ pub(super) fn poll(fds: &[(RawFd, bool)], timeout: Duration) -> io::Result<Vec<R
     let mut polled: Vec<libc::pollfd> = fds
         .iter()
         .map(|&(fd, write)| {
-            libc::pollfd { fd, events: if write { libc::POLLOUT } else { libc::POLLIN }, revents: 0 }
+            let events = if write { libc::POLLOUT } else { libc::POLLIN };
+            libc::pollfd { fd, events, revents: 0 }
         })
         .collect();
     let millis = timeout.as_millis().clamp(0, i32::MAX as u128) as libc::c_int;

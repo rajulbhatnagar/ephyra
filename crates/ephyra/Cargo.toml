@@ -13,7 +13,7 @@ rust-version.workspace = true
 include = ["src/**", "build.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
 
 [package.metadata.docs.rs]
-features = ["coverage"]
+features = ["coverage", "worker"]
 
 [features]
 default = ["json", "derive"]

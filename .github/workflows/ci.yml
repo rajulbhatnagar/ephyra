@@ -48,6 +48,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy -p ephyra --all-targets --no-default-features -- -D warnings
       - run: cargo clippy -p ephyra --all-targets --no-default-features --features coverage-model -- -D warnings
+      - run: cargo clippy -p ephyra --all-targets --features worker -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -83,6 +84,9 @@ jobs:
       - run: cargo test -p ephyra --no-default-features --features coverage
       - run: cargo test -p ephyra --no-default-features --features coverage-model
       - run: cargo test -p ephyra --no-default-features --features derive
+      # The worker driver (Linux): its contract re-executes the test binary as
+      # the scripted worker, and the report snapshots use /bin/sh.
+      - run: cargo test -p ephyra --features worker
 
   coverage:
     name: Coverage feature (instrumented and not)

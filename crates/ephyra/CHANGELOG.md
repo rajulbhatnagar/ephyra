@@ -159,6 +159,15 @@ All notable changes to `ephyra` are documented here. The format follows
 
 ### Added
 
+- `ephyra::worker` (feature `worker`, Linux): a driver for a long-lived worker
+  process spoken to in JSON lines, so a property can test a program in
+  another language with one `Worker::spawn` and one `call` per input. A
+  crash, a timeout and a protocol error are failures with the escaped tail
+  of the worker's stderr and a panic site of their own for each kind and
+  common signal. The worker runs in its own process group, with a cleared
+  environment, and its whole group is killed on failure; it dies with the
+  thread that spawned it, and a later run reports any worker that outlived
+  its parent. New dependency: `libc` (unix, optional).
 - `#[ephyra(max_depth = N)]` on a type with `#[derive(Arbitrary)]` bounds a
   recursive type (fields `Box<Self>`, `Vec<Self>` or `Option<Box<Self>>`): at
   depth `N` a variant with a `Box<Self>` field is not chosen, a `Vec<Self>`
