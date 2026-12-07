@@ -33,8 +33,9 @@
 //! request, one run at a time. Every request must name the server in its
 //! `Host` (`127.0.0.1`, `localhost` or `[::1]`, with the bound port), so a
 //! page that reaches it through another name (DNS rebinding) is refused;
-//! a POST that carries an `Origin` must come from that same origin, port
-//! included, so pages served by other local ports cannot start runs.
+//! a POST that carries an `Origin` must come from the origin it is
+//! addressed to (`http://` and that `Host`), so pages served by other local
+//! ports or names cannot start runs.
 
 use std::{
     collections::{
@@ -493,14 +494,15 @@ fn addressed_to_this_server(request: &Request, port: u16) -> bool {
 }
 
 /// A browser sends `Origin` on every cross-site POST; only the page itself
-/// (same origin, port included) and non-browser clients (no header) may
-/// change state.
-fn same_origin(request: &Request, port: u16) -> bool {
-    match request.origins.as_slice() {
-        [] => true,
-        [origin] => {
-            origin.strip_prefix("http://").is_some_and(|rest| names_this_server(rest, port))
-        },
+/// and non-browser clients (no header) may change state. The page itself is
+/// the origin the request is addressed to: `http://` and the request's own
+/// `Host`, so a page on another port, or on another loopback name that may
+/// be another process (`[::1]` with the same port), is refused. Call it only
+/// for a request [`addressed_to_this_server`].
+fn same_origin(request: &Request) -> bool {
+    match (request.origins.as_slice(), request.hosts.as_slice()) {
+        ([], _) => true,
+        ([origin], [host]) => origin.strip_prefix("http://") == Some(host.as_str()),
         _ => false,
     }
 }
@@ -514,7 +516,7 @@ fn handle(stream: TcpStream, state: &Arc<State>) -> io::Result<()> {
     if !addressed_to_this_server(&request, state.port) {
         return respond(&mut stream, 403, "text/plain", b"requests must name this server in Host");
     }
-    if request.method == "POST" && !same_origin(&request, state.port) {
+    if request.method == "POST" && !same_origin(&request) {
         return respond(&mut stream, 403, "text/plain", b"cross-site requests are refused");
     }
     match (request.method.as_str(), request.path.as_str()) {
@@ -1329,7 +1331,10 @@ mod tests {
     #[test]
     fn another_local_port_cannot_post() {
         let dir = temp_dir("other-port");
-        let server = start(Options { dir: dir.clone(), port: 0, ..Options::default() }).unwrap();
+        // A run that gets through must not start a real cargo.
+        let cargo = dir.join("no-such-cargo");
+        let server =
+            start(Options { dir: dir.clone(), port: 0, cargo, ..Options::default() }).unwrap();
         let addr = server.addr();
         let port = addr.port();
         let other = port.wrapping_add(1);
@@ -1339,6 +1344,9 @@ mod tests {
             format!("http://127.0.0.1:{other}"),
             format!("http://localhost:{other}"),
             "http://localhost".to_string(),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+            format!("https://127.0.0.1:{port}"),
             "null".to_string(),
         ] {
             let headers = format!("{host}Origin: {origin}\r\n");
@@ -1348,7 +1356,7 @@ mod tests {
         }
         assert!(!dir.join("targets.jsonl").exists());
         assert_eq!(request(addr, &format!("GET /api/run HTTP/1.1\r\n{host}\r\n")).1, "null");
-        let own = format!("{host}Origin: http://localhost:{port}\r\n");
+        let own = format!("{host}Origin: http://127.0.0.1:{port}\r\n");
         assert_eq!(post(addr, "/api/targets", body, &own).0, 200);
         server.stop();
         let _ = fs::remove_dir_all(&dir);

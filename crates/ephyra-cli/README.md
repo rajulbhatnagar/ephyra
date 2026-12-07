@@ -28,7 +28,8 @@ output, and refreshes the pages as they are written; served grid pages gain
 
 The page listens on `127.0.0.1` only, answers only requests addressed to
 `127.0.0.1`, `localhost` or `[::1]` with its own port, and accepts changes
-(runs, targets) only from its own page or from clients that send no `Origin`.
+(runs, targets) only from the page at the address the request is sent to, or
+from clients that send no `Origin`.
 To reach it from another machine, forward the same port (for example
 `ssh -L 7878:127.0.0.1:7878 host`).
 

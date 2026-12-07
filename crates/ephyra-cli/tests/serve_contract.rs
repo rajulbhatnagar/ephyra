@@ -6,15 +6,17 @@
 //!
 //! The server binds `127.0.0.1`, but a browser can still reach it through a name the
 //! attacker controls (DNS rebinding: `evil.example` resolves to `127.0.0.1`), and any page
-//! on another local port is a different origin. So every request must name the server in
-//! its `Host` (`127.0.0.1`, `localhost` or `[::1]`, with the bound port), and a POST that
-//! carries an `Origin` must come from that same origin, exact port included. A refused
-//! request gets 403 and changes nothing.
+//! on another local port, or on another loopback name, is a different origin. So every
+//! request must name the server in its one `Host` (`127.0.0.1`, `localhost` or `[::1]`,
+//! with the bound port), and a POST that carries an `Origin` must come from the origin it
+//! is addressed to: `http://` and that same `Host`. A refused request gets 403 and changes
+//! nothing; on every route.
 //!
 //! Hosts and origins are built from parts (a name, a port, a scheme), each drawn from a
 //! pool that starts with its edges: the allowed names in other cases, trailing dots,
-//! unbracketed IPv6, look-alike names, the neighbouring ports, no port, `null`. Whether a
-//! request must be served follows from the parts, not from a copy of the server's check.
+//! unbracketed IPv6, look-alike names, the neighbouring ports, the bound port with
+//! something after it, no port, `null`, two headers. Whether a request must be served
+//! follows from the parts, not from a copy of the server's check.
 //!
 //! See CONTRIBUTING.md, "Bugs: a property for the class, and a regression entry".
 
@@ -24,7 +26,10 @@ use std::{
         Read,
         Write,
     },
-    net::TcpStream,
+    net::{
+        SocketAddr,
+        TcpStream,
+    },
     time::Duration,
 };
 
@@ -82,6 +87,8 @@ enum Port {
     Off(i32),
     /// The bound port with a leading zero.
     LeadingZero,
+    /// The bound port with this after it: the right authority is a prefix of the value.
+    Suffixed(&'static str),
     /// A fixed port.
     Fixed(u16),
 }
@@ -94,6 +101,7 @@ impl Port {
             Port::Empty => ":".to_string(),
             Port::Off(d) => format!(":{}", (i32::from(bound) + d).rem_euclid(65536)),
             Port::LeadingZero => format!(":0{bound}"),
+            Port::Suffixed(tail) => format!(":{bound}{tail}"),
             Port::Fixed(p) => format!(":{p}"),
         }
     }
@@ -105,18 +113,19 @@ impl Port {
             Port::Absent => bound == 80,
             Port::Off(d) => (i32::from(bound) + d).rem_euclid(65536) == i32::from(bound),
             Port::Fixed(p) => *p == bound,
-            Port::Empty | Port::LeadingZero => false,
+            Port::Empty | Port::LeadingZero | Port::Suffixed(_) => false,
         }
     }
 }
 
 /// A port other than the bound one, mostly (`Fixed` can hit it by chance).
 fn port(g: &mut Source) -> Port {
-    match g.int(0u8..5) {
+    match g.int(0u8..6) {
         0 => Port::Absent,
         1 => Port::Off(*g.pick(&[1, -1, 2, 1000])),
         2 => Port::Empty,
         3 => Port::LeadingZero,
+        4 => Port::Suffixed(g.pick(&["0", "9", ".", "/", "@evil.example", ":1"])),
         _ => Port::Fixed(*g.pick(&[80, 0, 443, 7878, 65535, 8080])),
     }
 }
@@ -145,49 +154,56 @@ fn authority(g: &mut Source) -> Authority {
     match g.int(0u8..5) {
         0 | 1 => Authority { name: own, port: Port::Bound },
         2 => Authority { name: own, port: port(g) },
-        3 => Authority { name: *g.pick(NAMES), port: Port::Bound },
-        _ => Authority { name: *g.pick(NAMES), port: port(g) },
+        3 => Authority { name: g.pick(NAMES), port: Port::Bound },
+        _ => Authority { name: g.pick(NAMES), port: port(g) },
     }
 }
 
-/// The `Origin` a request carries.
+/// An `Origin` header value.
 #[derive(Clone, Debug)]
 enum Origin {
-    Absent,
     Null,
     Url { scheme: &'static str, authority: Authority },
 }
 
 impl Origin {
-    fn render(&self, bound: u16) -> Option<String> {
+    fn render(&self, bound: u16) -> String {
         match self {
-            Origin::Absent => None,
-            Origin::Null => Some("null".to_string()),
-            Origin::Url { scheme, authority } => {
-                Some(format!("{scheme}://{}", authority.render(bound)))
-            },
-        }
-    }
-
-    /// Whether a POST with this origin comes from the server's own page (or from no
-    /// browser at all: browsers send `Origin` on every POST).
-    fn is_own_page(&self, bound: u16) -> bool {
-        match self {
-            Origin::Absent => true,
-            Origin::Null => false,
-            Origin::Url { scheme, authority } => {
-                *scheme == "http" && authority.is_the_server(bound)
-            },
+            Origin::Null => "null".to_string(),
+            Origin::Url { scheme, authority } => format!("{scheme}://{}", authority.render(bound)),
         }
     }
 }
 
-/// One request: its `Host` headers (none, one, or two), method and origin.
+/// Every route, by method and path. `/api/events` is left out: once served it streams
+/// until the server stops.
+const ROUTES: &[(&str, &str)] = &[
+    ("GET", "/grid/demo.html"),
+    ("GET", "/"),
+    ("GET", "/api/state"),
+    ("GET", "/api/run"),
+    ("POST", "/api/targets"),
+    ("POST", "/api/targets/clear"),
+    ("POST", "/api/run"),
+    ("POST", "/api/discover"),
+];
+
+/// One request: its `Host` headers (none, one, or two), route and `Origin` headers.
 #[derive(Clone, Debug)]
 struct Case {
     hosts: Vec<Authority>,
-    post: bool,
-    origin: Origin,
+    route: (&'static str, &'static str),
+    origins: Vec<Origin>,
+}
+
+fn origin(g: &mut Source, hosts: &[Authority]) -> Origin {
+    let schemes = ["http", "http", "https", "ws"];
+    match (g.int(0u8..6), hosts.first()) {
+        // The address the request is sent to, in the same or another scheme.
+        (0..=2, Some(host)) => Origin::Url { scheme: g.pick(&schemes), authority: host.clone() },
+        (5, _) => Origin::Null,
+        _ => Origin::Url { scheme: g.pick(&schemes), authority: authority(g) },
+    }
 }
 
 fn case(g: &mut Source) -> Case {
@@ -196,18 +212,37 @@ fn case(g: &mut Source) -> Case {
         1 => vec![authority(g), authority(g)],
         _ => vec![authority(g)],
     };
-    let origin = match g.int(0u8..6) {
-        0 => Origin::Absent,
-        1 => Origin::Null,
-        _ => Origin::Url {
-            scheme: *g.pick(&["http", "http", "https", "ws"]),
-            authority: authority(g),
-        },
+    let route = *g.pick(ROUTES);
+    let origins = match g.int(0u8..8) {
+        0 | 1 => Vec::new(),
+        2 => vec![origin(g, &hosts), origin(g, &hosts)],
+        _ => vec![origin(g, &hosts)],
     };
-    Case { hosts, post: g.bool(), origin }
+    Case { hosts, route, origins }
 }
 
-fn send(addr: std::net::SocketAddr, raw: &str) -> Result<u16, String> {
+impl Case {
+    /// Whether the server must serve this request: one `Host` naming it, and for a POST no
+    /// `Origin`, or one that is `http://` and that same `Host`.
+    fn served(&self, bound: u16) -> bool {
+        let [host] = self.hosts.as_slice() else {
+            return false;
+        };
+        if !host.is_the_server(bound) {
+            return false;
+        }
+        self.route.0 != "POST"
+            || match self.origins.as_slice() {
+                [] => true,
+                [Origin::Url { scheme: "http", authority }] => {
+                    authority.render(bound).eq_ignore_ascii_case(&host.render(bound))
+                },
+                _ => false,
+            }
+    }
+}
+
+fn send(addr: SocketAddr, raw: &str) -> Result<u16, String> {
     let mut stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
     stream.write_all(raw.as_bytes()).map_err(|e| e.to_string())?;
@@ -226,42 +261,45 @@ fn visualize_answers_only_requests_addressed_to_itself() {
     fs::create_dir_all(dir.path().join("coverage")).unwrap();
     fs::write(dir.path().join("coverage/demo.html"), "<html>demo</html>").unwrap();
     let targets = dir.path().join("targets.jsonl");
-    let server =
-        start(Options { dir: dir.path().to_path_buf(), port: 0, ..Options::default() }).unwrap();
+    // A run that gets through fails to start (400) instead of running cargo.
+    let cargo = dir.path().join("no-such-cargo");
+    let options = Options { dir: dir.path().to_path_buf(), port: 0, cargo, ..Options::default() };
+    let server = start(options).unwrap();
     let addr = server.addr();
     let bound = addr.port();
-    let lines = || fs::read_to_string(&targets).map_or(0, |t| t.lines().count());
+    let target = "{\"file\":\"src/lib.rs\",\"begin_line\":1,\"end_line\":2}";
 
-    let cases = Config::default().seed(0x7155).tests(300).no_regressions();
+    let cases = Config::default().seed(0x7155).tests(400).no_regressions();
     check(&cases, case, |case| -> Result<(), String> {
+        // One target already there, so that a clear that got through shows.
+        fs::write(&targets, format!("{target}\n")).unwrap();
         let mut head = String::new();
         for host in &case.hosts {
             head.push_str(&format!("Host: {}\r\n", host.render(bound)));
         }
-        if let Some(origin) = case.origin.render(bound) {
-            head.push_str(&format!("Origin: {origin}\r\n"));
+        for origin in &case.origins {
+            head.push_str(&format!("Origin: {}\r\n", origin.render(bound)));
         }
-        let addressed = matches!(case.hosts.as_slice(), [host] if host.is_the_server(bound));
-        let served = addressed && (!case.post || case.origin.is_own_page(bound));
-        let before = lines();
-        let raw = if case.post {
-            let body = "{\"file\":\"src/lib.rs\",\"begin_line\":1,\"end_line\":2}";
-            format!(
-                "POST /api/targets HTTP/1.1\r\n{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-        } else {
-            format!("GET /grid/demo.html HTTP/1.1\r\n{head}\r\n")
-        };
+        let (method, path) = case.route;
+        let body = if method == "POST" { target } else { "" };
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\n{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
         let status = send(addr, &raw)?;
-        let added = lines() - before;
-        let expected = if served { 200 } else { 403 };
-        if status != expected {
-            return Err(format!("{raw:?} got {status}, expected {expected}"));
+        let after = fs::read_to_string(&targets).unwrap_or_default().lines().count();
+        let served = case.served(bound);
+        if served == (status == 403) {
+            let expected = if served { "served" } else { "refused with 403" };
+            return Err(format!("{raw:?} got {status}, expected it {expected}"));
         }
-        let expected_added = usize::from(served && case.post);
-        if added != expected_added {
-            return Err(format!("{raw:?} added {added} targets, expected {expected_added}"));
+        let expected_after = match (served, path) {
+            (true, "/api/targets") => 2,
+            (true, "/api/targets/clear") => 0,
+            _ => 1,
+        };
+        if after != expected_after {
+            return Err(format!("{raw:?} left {after} targets, expected {expected_after}"));
         }
         Ok(())
     })

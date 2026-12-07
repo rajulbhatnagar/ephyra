@@ -1,20 +1,21 @@
 diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
 --- a/crates/ephyra-cli/src/serve.rs
 +++ b/crates/ephyra-cli/src/serve.rs
-@@ -30,11 +30,7 @@
+@@ -30,12 +30,7 @@
  //!
  //! The server binds to `127.0.0.1` only and speaks plain HTTP/1.1 from
  //! the standard library. The only thing it ever starts is `cargo`, on
 -//! request, one run at a time. Every request must name the server in its
 -//! `Host` (`127.0.0.1`, `localhost` or `[::1]`, with the bound port), so a
 -//! page that reaches it through another name (DNS rebinding) is refused;
--//! a POST that carries an `Origin` must come from that same origin, port
--//! included, so pages served by other local ports cannot start runs.
+-//! a POST that carries an `Origin` must come from the origin it is
+-//! addressed to (`http://` and that `Host`), so pages served by other local
+-//! ports or names cannot start runs.
 +//! request, one run at a time; cross-site requests are refused by origin.
  
  use std::{
      collections::{
-@@ -226,8 +222,6 @@
+@@ -227,8 +222,6 @@
  
  struct State {
      options: Options,
@@ -23,7 +24,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
      stop: Arc<AtomicBool>,
      run: Mutex<Option<RunLog>>,
      /// Workspace members and their features, from `cargo metadata`, read
-@@ -374,7 +368,6 @@
+@@ -375,7 +368,6 @@
      let stop = Arc::new(AtomicBool::new(false));
      let state = Arc::new(State {
          options,
@@ -31,7 +32,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
          stop: stop.clone(),
          run: Mutex::new(None),
          members: Mutex::new(None),
-@@ -403,10 +396,7 @@
+@@ -404,10 +396,7 @@
  struct Request {
      method: String,
      path: String,
@@ -43,7 +44,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
      body: Vec<u8>,
  }
  
-@@ -420,8 +410,7 @@
+@@ -421,8 +410,7 @@
      let target = parts.next().unwrap_or("/");
      let path = target.split('?').next().unwrap_or("/").to_string();
      let mut content_length = 0usize;
@@ -53,7 +54,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
      loop {
          line.clear();
          if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
-@@ -430,10 +419,8 @@
+@@ -431,10 +419,8 @@
          let lower = line.to_ascii_lowercase();
          if let Some(value) = lower.strip_prefix("content-length:") {
              content_length = value.trim().parse().unwrap_or(0);
@@ -65,7 +66,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
          }
      }
      if content_length > 1 << 20 {
-@@ -441,7 +428,7 @@
+@@ -442,7 +428,7 @@
      }
      let mut body = vec![0; content_length];
      reader.read_exact(&mut body)?;
@@ -74,7 +75,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
  }
  
  fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
-@@ -468,32 +455,14 @@
+@@ -469,35 +455,14 @@
      respond(stream, status, "application/json", value.to_string().as_bytes())
  }
  
@@ -97,15 +98,17 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
 -}
 -
  /// A browser sends `Origin` on every cross-site POST; only the page itself
--/// (same origin, port included) and non-browser clients (no header) may
--/// change state.
--fn same_origin(request: &Request, port: u16) -> bool {
--    match request.origins.as_slice() {
--        [] => true,
--        [origin] => origin.strip_prefix("http://").is_some_and(|rest| names_this_server(rest, port)),
--        _ => false,
+-/// and non-browser clients (no header) may change state. The page itself is
+-/// the origin the request is addressed to: `http://` and the request's own
+-/// `Host`, so a page on another port, or on another loopback name that may
+-/// be another process (`[::1]` with the same port), is refused. Call it only
+-/// for a request [`addressed_to_this_server`].
 +/// (same origin) and non-browser clients (no header) may change state.
-+fn same_origin(request: &Request) -> bool {
+ fn same_origin(request: &Request) -> bool {
+-    match (request.origins.as_slice(), request.hosts.as_slice()) {
+-        ([], _) => true,
+-        ([origin], [host]) => origin.strip_prefix("http://") == Some(host.as_str()),
+-        _ => false,
 +    match &request.origin {
 +        None => true,
 +        Some(origin) => {
@@ -114,15 +117,13 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
      }
  }
  
-@@ -503,10 +472,7 @@
+@@ -507,9 +472,6 @@
      let Some(request) = read_request(&mut reader)? else {
          return Ok(());
      };
 -    if !addressed_to_this_server(&request, state.port) {
 -        return respond(&mut stream, 403, "text/plain", b"requests must name this server in Host");
 -    }
--    if request.method == "POST" && !same_origin(&request, state.port) {
-+    if request.method == "POST" && !same_origin(&request) {
+     if request.method == "POST" && !same_origin(&request) {
          return respond(&mut stream, 403, "text/plain", b"cross-site requests are refused");
      }
-     match (request.method.as_str(), request.path.as_str()) {
