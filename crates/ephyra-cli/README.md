@@ -26,6 +26,12 @@ property or test on request with `cargo` on an instrumented build, streams the
 output, and refreshes the pages as they are written; served grid pages gain
 "Run" and "Add to targets.jsonl" buttons.
 
+The page listens on `127.0.0.1` only, answers only requests addressed to
+`127.0.0.1`, `localhost` or `[::1]` with its own port, and accepts changes
+(runs, targets) only from its own page or from clients that send no `Origin`.
+To reach it from another machine, forward the same port (for example
+`ssh -L 7878:127.0.0.1:7878 host`).
+
 ## Generators and strategies
 
 Generators and strategies are ordinary Rust in the project:

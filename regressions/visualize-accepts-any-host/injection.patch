@@ -1,0 +1,128 @@
+diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
+--- a/crates/ephyra-cli/src/serve.rs
++++ b/crates/ephyra-cli/src/serve.rs
+@@ -30,11 +30,7 @@
+ //!
+ //! The server binds to `127.0.0.1` only and speaks plain HTTP/1.1 from
+ //! the standard library. The only thing it ever starts is `cargo`, on
+-//! request, one run at a time. Every request must name the server in its
+-//! `Host` (`127.0.0.1`, `localhost` or `[::1]`, with the bound port), so a
+-//! page that reaches it through another name (DNS rebinding) is refused;
+-//! a POST that carries an `Origin` must come from that same origin, port
+-//! included, so pages served by other local ports cannot start runs.
++//! request, one run at a time; cross-site requests are refused by origin.
+ 
+ use std::{
+     collections::{
+@@ -226,8 +222,6 @@
+ 
+ struct State {
+     options: Options,
+-    /// The port the listener is bound to: requests must name it.
+-    port: u16,
+     stop: Arc<AtomicBool>,
+     run: Mutex<Option<RunLog>>,
+     /// Workspace members and their features, from `cargo metadata`, read
+@@ -374,7 +368,6 @@
+     let stop = Arc::new(AtomicBool::new(false));
+     let state = Arc::new(State {
+         options,
+-        port: addr.port(),
+         stop: stop.clone(),
+         run: Mutex::new(None),
+         members: Mutex::new(None),
+@@ -403,10 +396,7 @@
+ struct Request {
+     method: String,
+     path: String,
+-    /// Every `Host` header, lowercased (one, if the request is well formed).
+-    hosts: Vec<String>,
+-    /// Every `Origin` header, lowercased.
+-    origins: Vec<String>,
++    origin: Option<String>,
+     body: Vec<u8>,
+ }
+ 
+@@ -420,8 +410,7 @@
+     let target = parts.next().unwrap_or("/");
+     let path = target.split('?').next().unwrap_or("/").to_string();
+     let mut content_length = 0usize;
+-    let mut hosts = Vec::new();
+-    let mut origins = Vec::new();
++    let mut origin = None;
+     loop {
+         line.clear();
+         if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+@@ -430,10 +419,8 @@
+         let lower = line.to_ascii_lowercase();
+         if let Some(value) = lower.strip_prefix("content-length:") {
+             content_length = value.trim().parse().unwrap_or(0);
+-        } else if let Some(value) = lower.strip_prefix("host:") {
+-            hosts.push(value.trim().to_string());
+         } else if let Some(value) = lower.strip_prefix("origin:") {
+-            origins.push(value.trim().to_string());
++            origin = Some(value.trim().to_string());
+         }
+     }
+     if content_length > 1 << 20 {
+@@ -441,7 +428,7 @@
+     }
+     let mut body = vec![0; content_length];
+     reader.read_exact(&mut body)?;
+-    Ok(Some(Request { method, path, hosts, origins, body }))
++    Ok(Some(Request { method, path, origin, body }))
+ }
+ 
+ fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
+@@ -468,32 +455,14 @@
+     respond(stream, status, "application/json", value.to_string().as_bytes())
+ }
+ 
+-/// Whether `authority` (a `Host` value, or an origin without its scheme)
+-/// names this server: a loopback name with the bound `port`, which a browser
+-/// leaves out only when it is 80. Exact, so a trailing dot, another port or
+-/// a name that merely contains `localhost` does not count.
+-fn names_this_server(authority: &str, port: u16) -> bool {
+-    ["127.0.0.1", "localhost", "[::1]"].iter().any(|name| {
+-        authority.eq_ignore_ascii_case(&format!("{name}:{port}"))
+-            || (port == 80 && authority.eq_ignore_ascii_case(name))
+-    })
+-}
+-
+-/// A browser always sends `Host`, and sends the name it resolved, so a page
+-/// that reached the server through a rebound DNS name is refused here. A
+-/// request with no `Host`, or with several, is refused too.
+-fn addressed_to_this_server(request: &Request, port: u16) -> bool {
+-    matches!(request.hosts.as_slice(), [host] if names_this_server(host, port))
+-}
+-
+ /// A browser sends `Origin` on every cross-site POST; only the page itself
+-/// (same origin, port included) and non-browser clients (no header) may
+-/// change state.
+-fn same_origin(request: &Request, port: u16) -> bool {
+-    match request.origins.as_slice() {
+-        [] => true,
+-        [origin] => origin.strip_prefix("http://").is_some_and(|rest| names_this_server(rest, port)),
+-        _ => false,
++/// (same origin) and non-browser clients (no header) may change state.
++fn same_origin(request: &Request) -> bool {
++    match &request.origin {
++        None => true,
++        Some(origin) => {
++            origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:")
++        },
+     }
+ }
+ 
+@@ -503,10 +472,7 @@
+     let Some(request) = read_request(&mut reader)? else {
+         return Ok(());
+     };
+-    if !addressed_to_this_server(&request, state.port) {
+-        return respond(&mut stream, 403, "text/plain", b"requests must name this server in Host");
+-    }
+-    if request.method == "POST" && !same_origin(&request, state.port) {
++    if request.method == "POST" && !same_origin(&request) {
+         return respond(&mut stream, 403, "text/plain", b"cross-site requests are refused");
+     }
+     match (request.method.as_str(), request.path.as_str()) {
