@@ -10,7 +10,8 @@
 //! request must name the server in its one `Host` (`127.0.0.1`, `localhost` or `[::1]`,
 //! with the bound port), and a POST that carries an `Origin` must come from the origin it
 //! is addressed to: `http://` and that same `Host`. A refused request gets 403 and changes
-//! nothing; on every route.
+//! nothing, and a served one gets its route's answer; on every route but `/api/events`,
+//! which streams once served (`serve.rs` tests refuse it by name).
 //!
 //! Hosts and origins are built from parts (a name, a port, a scheme), each drawn from a
 //! pool that starts with its edges: the allowed names in other cases, trailing dots,
@@ -175,24 +176,25 @@ impl Origin {
     }
 }
 
-/// Every route, by method and path. `/api/events` is left out: once served it streams
-/// until the server stops.
-const ROUTES: &[(&str, &str)] = &[
-    ("GET", "/grid/demo.html"),
-    ("GET", "/"),
-    ("GET", "/api/state"),
-    ("GET", "/api/run"),
-    ("POST", "/api/targets"),
-    ("POST", "/api/targets/clear"),
-    ("POST", "/api/run"),
-    ("POST", "/api/discover"),
+/// Every route, by method and path, with its status when served. `/api/events` is left
+/// out: once served it streams until the server stops. With a cargo that cannot start, a
+/// run answers 400.
+const ROUTES: &[(&str, &str, u16)] = &[
+    ("GET", "/grid/demo.html", 200),
+    ("GET", "/", 200),
+    ("GET", "/api/state", 200),
+    ("GET", "/api/run", 200),
+    ("POST", "/api/targets", 200),
+    ("POST", "/api/targets/clear", 200),
+    ("POST", "/api/run", 400),
+    ("POST", "/api/discover", 400),
 ];
 
 /// One request: its `Host` headers (none, one, or two), route and `Origin` headers.
 #[derive(Clone, Debug)]
 struct Case {
     hosts: Vec<Authority>,
-    route: (&'static str, &'static str),
+    route: (&'static str, &'static str, u16),
     origins: Vec<Origin>,
 }
 
@@ -280,7 +282,7 @@ fn visualize_answers_only_requests_addressed_to_itself() {
         for origin in &case.origins {
             head.push_str(&format!("Origin: {}\r\n", origin.render(bound)));
         }
-        let (method, path) = case.route;
+        let (method, path, answer) = case.route;
         let body = if method == "POST" { target } else { "" };
         let raw = format!(
             "{method} {path} HTTP/1.1\r\n{head}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -289,9 +291,9 @@ fn visualize_answers_only_requests_addressed_to_itself() {
         let status = send(addr, &raw)?;
         let after = fs::read_to_string(&targets).unwrap_or_default().lines().count();
         let served = case.served(bound);
-        if served == (status == 403) {
-            let expected = if served { "served" } else { "refused with 403" };
-            return Err(format!("{raw:?} got {status}, expected it {expected}"));
+        let expected = if served { answer } else { 403 };
+        if status != expected {
+            return Err(format!("{raw:?} got {status}, expected {expected}"));
         }
         let expected_after = match (served, path) {
             (true, "/api/targets") => 2,

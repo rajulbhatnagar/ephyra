@@ -75,7 +75,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
  }
  
  fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
-@@ -469,35 +455,14 @@
+@@ -469,37 +455,14 @@
      respond(stream, status, "application/json", value.to_string().as_bytes())
  }
  
@@ -100,30 +100,34 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
  /// A browser sends `Origin` on every cross-site POST; only the page itself
 -/// and non-browser clients (no header) may change state. The page itself is
 -/// the origin the request is addressed to: `http://` and the request's own
--/// `Host`, so a page on another port, or on another loopback name that may
--/// be another process (`[::1]` with the same port), is refused. Call it only
--/// for a request [`addressed_to_this_server`].
-+/// (same origin) and non-browser clients (no header) may change state.
- fn same_origin(request: &Request) -> bool {
+-/// `Host`, which must name this server. So a page on another port, or on
+-/// another loopback name (`[::1]` with the same port can be another
+-/// process), is refused.
+-fn same_origin(request: &Request, port: u16) -> bool {
 -    match (request.origins.as_slice(), request.hosts.as_slice()) {
 -        ([], _) => true,
--        ([origin], [host]) => origin.strip_prefix("http://") == Some(host.as_str()),
--        _ => false,
+-        ([origin], [host]) => {
+-            names_this_server(host, port) && origin.strip_prefix("http://") == Some(host.as_str())
++/// (same origin) and non-browser clients (no header) may change state.
++fn same_origin(request: &Request) -> bool {
 +    match &request.origin {
 +        None => true,
 +        Some(origin) => {
 +            origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:")
-+        },
+         },
+-        _ => false,
      }
  }
  
-@@ -507,9 +472,6 @@
+@@ -509,10 +472,7 @@
      let Some(request) = read_request(&mut reader)? else {
          return Ok(());
      };
 -    if !addressed_to_this_server(&request, state.port) {
 -        return respond(&mut stream, 403, "text/plain", b"requests must name this server in Host");
 -    }
-     if request.method == "POST" && !same_origin(&request) {
+-    if request.method == "POST" && !same_origin(&request, state.port) {
++    if request.method == "POST" && !same_origin(&request) {
          return respond(&mut stream, 403, "text/plain", b"cross-site requests are refused");
      }
+     match (request.method.as_str(), request.path.as_str()) {

@@ -496,13 +496,15 @@ fn addressed_to_this_server(request: &Request, port: u16) -> bool {
 /// A browser sends `Origin` on every cross-site POST; only the page itself
 /// and non-browser clients (no header) may change state. The page itself is
 /// the origin the request is addressed to: `http://` and the request's own
-/// `Host`, so a page on another port, or on another loopback name that may
-/// be another process (`[::1]` with the same port), is refused. Call it only
-/// for a request [`addressed_to_this_server`].
-fn same_origin(request: &Request) -> bool {
+/// `Host`, which must name this server. So a page on another port, or on
+/// another loopback name (`[::1]` with the same port can be another
+/// process), is refused.
+fn same_origin(request: &Request, port: u16) -> bool {
     match (request.origins.as_slice(), request.hosts.as_slice()) {
         ([], _) => true,
-        ([origin], [host]) => origin.strip_prefix("http://") == Some(host.as_str()),
+        ([origin], [host]) => {
+            names_this_server(host, port) && origin.strip_prefix("http://") == Some(host.as_str())
+        },
         _ => false,
     }
 }
@@ -516,7 +518,7 @@ fn handle(stream: TcpStream, state: &Arc<State>) -> io::Result<()> {
     if !addressed_to_this_server(&request, state.port) {
         return respond(&mut stream, 403, "text/plain", b"requests must name this server in Host");
     }
-    if request.method == "POST" && !same_origin(&request) {
+    if request.method == "POST" && !same_origin(&request, state.port) {
         return respond(&mut stream, 403, "text/plain", b"cross-site requests are refused");
     }
     match (request.method.as_str(), request.path.as_str()) {
@@ -1354,10 +1356,12 @@ mod tests {
                 assert_eq!(post(addr, path, body, &headers).0, 403, "{origin} {path}");
             }
         }
+        // Two origins, even both right, are not one page.
+        let own = format!("Origin: http://127.0.0.1:{port}\r\n");
+        assert_eq!(post(addr, "/api/targets", body, &format!("{host}{own}{own}")).0, 403);
         assert!(!dir.join("targets.jsonl").exists());
         assert_eq!(request(addr, &format!("GET /api/run HTTP/1.1\r\n{host}\r\n")).1, "null");
-        let own = format!("{host}Origin: http://127.0.0.1:{port}\r\n");
-        assert_eq!(post(addr, "/api/targets", body, &own).0, 200);
+        assert_eq!(post(addr, "/api/targets", body, &format!("{host}{own}")).0, 200);
         server.stop();
         let _ = fs::remove_dir_all(&dir);
     }
