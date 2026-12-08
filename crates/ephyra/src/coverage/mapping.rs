@@ -33,6 +33,9 @@ pub(crate) struct Mapping {
     pub files: Vec<String>,
     functions: Vec<MappedFunction>,
     index: HashMap<(u64, u64), usize>,
+    /// Function records left out, as their regions span more lines than a
+    /// function, or what is left of the mapping's lines, may.
+    pub skipped: usize,
 }
 
 impl Mapping {
@@ -55,34 +58,89 @@ impl Mapping {
 /// mapping sections or they cannot be parsed.
 pub(crate) fn read_current_exe() -> Result<Mapping, String> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?;
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let file = object::File::parse(&*bytes).map_err(|e| e.to_string())?;
-    let mut covmap = None;
-    let mut covfun = None;
-    for section in file.sections() {
-        let name = section.name().unwrap_or("");
-        let is_map = name.ends_with("llvm_covmap") || name.starts_with(".lcovmap");
-        let is_fun = name.ends_with("llvm_covfun") || name.starts_with(".lcovfun");
-        if is_map || is_fun {
-            let data = section.data().map_err(|e| e.to_string())?.to_vec();
-            if is_map {
-                covmap = Some(data);
-            } else {
-                covfun = Some(data);
-            }
-        }
-    }
-    match (covmap, covfun) {
+    let sections = read_binary(&path)?;
+    match (sections.covmap, sections.covfun) {
         (Some(map), Some(fun)) => parse(&map, &fun),
         _ => Err("no coverage mapping sections".to_string()),
     }
 }
 
-/// Parse the two sections.
+/// The largest section read from a binary, in bytes.
+const MAX_SECTION: u64 = 1 << 30;
+
+/// The coverage sections of a binary, when it has them.
+#[derive(Debug, Default)]
+pub(crate) struct Sections {
+    pub covmap: Option<Vec<u8>>,
+    pub covfun: Option<Vec<u8>>,
+    /// The profile names (`__llvm_prf_names`).
+    pub names: Option<Vec<u8>>,
+}
+
+/// Read the coverage mapping and profile names sections of the binary at
+/// `path`, and nothing else of it: only those sections are read from the
+/// file, each up to [`MAX_SECTION`] bytes.
+pub(crate) fn read_binary(path: &std::path::Path) -> Result<Sections, String> {
+    // Not a FIFO, say, whose open would block.
+    let regular =
+        std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.is_file();
+    if !regular {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let cache = object::ReadCache::new(file);
+    let binary = object::File::parse(&cache).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut sections = Sections::default();
+    for section in binary.sections() {
+        let name = section.name().unwrap_or("");
+        let slot = if name.ends_with("llvm_covmap") || name.starts_with(".lcovmap") {
+            &mut sections.covmap
+        } else if name.ends_with("llvm_covfun") || name.starts_with(".lcovfun") {
+            &mut sections.covfun
+        } else if name.ends_with("llvm_prf_names") || name.starts_with(".lprfn") {
+            &mut sections.names
+        } else {
+            continue;
+        };
+        if section.size() > MAX_SECTION {
+            return Err(format!("{}: section {name} has {} bytes", path.display(), section.size()));
+        }
+        *slot = Some(section.data().map_err(|e| e.to_string())?.to_vec());
+    }
+    Ok(sections)
+}
+
+/// The most bytes of file names a mapping holds, over all its filenames
+/// tables, inflated and joined to their compilation directories.
+const MAX_FILENAMES: usize = 256 << 20;
+
+/// The most items a count read from the sections reserves room for ahead:
+/// more grow as they are read.
+const MAX_RESERVE: usize = 4096;
+
+/// The most lines one region may span (the grid and the line counts visit
+/// each of its lines): a function with a region over more is left out.
+pub(crate) const MAX_REGION_LINES: u64 = 1 << 20;
+/// The most lines the regions of one function, and of a whole mapping, may
+/// span in all (each region counts its lines plus one): what the line counts
+/// of one function and the grid of all of them visit.
+const MAX_FUNCTION_LINES: u64 = 1 << 22;
+const MAX_MAPPING_LINES: u64 = 1 << 27;
+
+/// Parse the two sections. They need not be trusted (the binary of a worker,
+/// say): sizes and counts are checked against the bytes they describe, the
+/// filenames tables inflate to at most their declared size, and the file
+/// names take at most [`MAX_FILENAMES`] bytes in all; anything else is an
+/// error. A function is left out, and counted in [`Mapping::skipped`], when
+/// a region of it spans more than [`MAX_REGION_LINES`] lines, or its regions
+/// more than [`MAX_FUNCTION_LINES`] in all, or than what is left of
+/// [`MAX_MAPPING_LINES`] for the functions kept.
 pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
     let mut mapping = Mapping::default();
     // filenames_ref -> indices into mapping.files
     let mut tables: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut budget = MAX_FILENAMES;
+    let mut lines = MAX_MAPPING_LINES;
     let mut pos = 0;
     while pos + 16 <= covmap.len() {
         let filenames_size = u32_at(covmap, pos + 4)? as usize;
@@ -93,7 +151,7 @@ pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
         let blob =
             covmap.get(pos + 16..pos + 16 + filenames_size).ok_or("truncated filenames table")?;
         let filenames_ref = super::names::name_ref(blob);
-        let names = decode_filenames(blob, version)?;
+        let names = decode_filenames(blob, version, &mut budget)?;
         let base = mapping.files.len();
         mapping.files.extend(names);
         tables.insert(filenames_ref, (base..mapping.files.len()).collect());
@@ -110,31 +168,43 @@ pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
         let Some(table) = tables.get(&filenames_ref) else {
             continue;
         };
-        let function = decode_function(data, table)?;
+        let Some(function) = decode_function(data, table, &mut lines)? else {
+            mapping.skipped += 1;
+            continue;
+        };
         mapping.index.entry((name_ref, func_hash)).or_insert(mapping.functions.len());
         mapping.functions.push(function);
     }
     Ok(mapping)
 }
 
-fn decode_filenames(blob: &[u8], version: u32) -> Result<Vec<String>, String> {
+/// The file names of a filenames table, charged to `budget`, the bytes of
+/// file names the mapping may still hold.
+fn decode_filenames(blob: &[u8], version: u32, budget: &mut usize) -> Result<Vec<String>, String> {
+    let over = |what: &str| format!("the file names take more than {MAX_FILENAMES} bytes ({what})");
     let (count, pos) = uleb(blob, 0)?;
     let (uncompressed_len, pos) = uleb(blob, pos)?;
     let (compressed_len, pos) = uleb(blob, pos)?;
     let raw: Vec<u8> = if compressed_len > 0 {
-        let packed = blob.get(pos..pos + compressed_len as usize).ok_or("truncated filenames")?;
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, uncompressed_len as usize)
+        let declared = usize::try_from(uncompressed_len)
+            .ok()
+            .filter(|&n| n <= *budget)
+            .ok_or_else(|| over(&format!("a table of {uncompressed_len}")))?;
+        let packed = span(blob, pos, compressed_len).ok_or("truncated filenames")?;
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, declared)
             .map_err(|e| format!("filenames inflate: {e:?}"))?
     } else {
         blob.get(pos..).ok_or("truncated filenames")?.to_vec()
     };
-    let mut names = Vec::with_capacity(count as usize);
+    *budget = budget.checked_sub(raw.len()).ok_or_else(|| over("inflated"))?;
+    // Each name takes at least a byte, its length.
+    let mut names = Vec::with_capacity(bounded(count, raw.len()));
     let mut at = 0;
     for _ in 0..count {
         let (len, next) = uleb(&raw, at)?;
-        let bytes = raw.get(next..next + len as usize).ok_or("truncated file name")?;
+        let bytes = span(&raw, next, len).ok_or("truncated file name")?;
         names.push(String::from_utf8_lossy(bytes).into_owned());
-        at = next + len as usize;
+        at = next + bytes.len();
     }
     // Version 6 and later put the compilation directory first and store
     // the other names relative to it when they are not absolute.
@@ -145,7 +215,9 @@ fn decode_filenames(blob: &[u8], version: u32) -> Result<Vec<String>, String> {
                 || name.starts_with('\\')
                 || name.as_bytes().get(1) == Some(&b':');
             if !absolute && !dir.is_empty() {
-                *name = format!("{}/{}", dir.trim_end_matches(['/', '\\']), name);
+                let dir = dir.trim_end_matches(['/', '\\']);
+                *budget = budget.checked_sub(dir.len() + 1).ok_or_else(|| over("joined"))?;
+                *name = format!("{dir}/{name}");
             }
         }
     }
@@ -162,9 +234,18 @@ fn decode_counter(encoded: u64) -> Result<Counter, String> {
     })
 }
 
-fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, String> {
+/// One function record's regions; the lines they span are charged to
+/// `lines`, what the mapping may still span. `None` when they span more
+/// than a function or what is left may.
+fn decode_function(
+    data: &[u8],
+    table: &[usize],
+    lines: &mut u64,
+) -> Result<Option<MappedFunction>, String> {
+    let mut own = MAX_FUNCTION_LINES;
     let (file_count, mut pos) = uleb(data, 0)?;
-    let mut files = Vec::with_capacity(file_count as usize);
+    // Each file id and each expression operand takes at least a byte.
+    let mut files = Vec::with_capacity(bounded(file_count, data.len()));
     for _ in 0..file_count {
         let (index, next) = uleb(data, pos)?;
         pos = next;
@@ -172,7 +253,7 @@ fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, Strin
     }
     let (expression_count, next) = uleb(data, pos)?;
     pos = next;
-    let mut expressions = Vec::with_capacity(expression_count as usize);
+    let mut expressions = Vec::with_capacity(bounded(expression_count, data.len() / 2));
     for _ in 0..expression_count {
         let (lhs, next) = uleb(data, pos)?;
         let (rhs, next) = uleb(data, next)?;
@@ -222,7 +303,19 @@ fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, Strin
             let (num_lines, next) = uleb(data, next)?;
             let (end_col, next) = uleb(data, next)?;
             pos = next;
-            line += line_delta;
+            line = line.checked_add(line_delta).ok_or("region line out of range")?;
+            // Charged to the mapping only once the function is kept.
+            if num_lines > MAX_REGION_LINES {
+                return Ok(None);
+            }
+            match own.checked_sub(num_lines + 1) {
+                Some(left) => own = left,
+                None => return Ok(None),
+            }
+            let end_line = line.checked_add(num_lines).map(u32::try_from);
+            let (Ok(start_line), Some(Ok(end_line))) = (u32::try_from(line), end_line) else {
+                return Err("region line out of range".to_string());
+            };
             let mut end_col = end_col as u32;
             if end_col & (1 << 31) != 0 {
                 kind = Kind::Gap;
@@ -236,16 +329,20 @@ fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, Strin
             regions.push(Region {
                 kind,
                 file,
-                start_line: line as u32,
+                start_line,
                 start_col,
-                end_line: (line + num_lines) as u32,
+                end_line,
                 end_col,
                 counter,
                 false_counter,
             });
         }
     }
-    Ok(MappedFunction { expressions, regions })
+    match lines.checked_sub(MAX_FUNCTION_LINES - own) {
+        Some(left) => *lines = left,
+        None => return Ok(None),
+    }
+    Ok(Some(MappedFunction { expressions, regions }))
 }
 
 /// The ULEB128 integer at `pos` and the position after it.
@@ -263,6 +360,18 @@ pub(crate) fn uleb(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), String>
         }
         shift += 7;
     }
+}
+
+/// `count` items, each taking at least one of `room` bytes: a capacity that
+/// a corrupt count cannot inflate, and at most [`MAX_RESERVE`].
+fn bounded(count: u64, room: usize) -> usize {
+    usize::try_from(count).map_or(room, |n| n.min(room)).min(MAX_RESERVE)
+}
+
+/// The `len` bytes of `bytes` at `pos`, when they are there.
+fn span(bytes: &[u8], pos: usize, len: u64) -> Option<&[u8]> {
+    let len = usize::try_from(len).ok()?;
+    bytes.get(pos..pos.checked_add(len)?)
 }
 
 fn u32_at(bytes: &[u8], pos: usize) -> Result<u32, String> {
@@ -412,6 +521,170 @@ mod tests {
         assert!(parse(&covmap, &covfun).unwrap_err().contains("version 2"));
         let (covmap, covfun) = sample();
         assert!(parse(&covmap, &covfun[..covfun.len() - 9]).is_err());
+    }
+
+    /// The sections come from a binary that need not be trusted: counts that
+    /// promise more than the bytes hold, a filenames table that inflates past
+    /// its size, a region that spans every line, and sizes that overflow are
+    /// errors, not panics or allocations of what they promise.
+    #[test]
+    fn untrusted_sizes_are_errors() {
+        let covmap_of = |blob: &[u8]| {
+            let mut covmap = Vec::new();
+            covmap.extend_from_slice(&0u32.to_le_bytes());
+            covmap.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            covmap.extend_from_slice(&0u32.to_le_bytes());
+            covmap.extend_from_slice(&6u32.to_le_bytes());
+            covmap.extend(blob);
+            covmap
+        };
+        // A table of u64::MAX names.
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, u64::MAX);
+        put_uleb(&mut blob, 1);
+        put_uleb(&mut blob, 0);
+        blob.push(0);
+        assert!(parse(&covmap_of(&blob), &[]).is_err());
+        // A table declaring 16 bytes that inflate to 8 MiB.
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&vec![1u8; 8 << 20], 10);
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, 1);
+        put_uleb(&mut blob, 16);
+        put_uleb(&mut blob, compressed.len() as u64);
+        blob.extend(&compressed);
+        assert!(parse(&covmap_of(&blob), &[]).is_err());
+        // A table declaring u64::MAX bytes, and one whose compressed size overflows.
+        for (uncompressed, packed) in [(u64::MAX, compressed.len() as u64), (16, u64::MAX)] {
+            let mut blob = Vec::new();
+            put_uleb(&mut blob, 1);
+            put_uleb(&mut blob, uncompressed);
+            put_uleb(&mut blob, packed);
+            blob.extend(&compressed);
+            assert!(parse(&covmap_of(&blob), &[]).is_err());
+        }
+        // A compilation directory of 1 MiB joined to 300 names: 300 MiB of names.
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, 301);
+        put_uleb(&mut blob, 0);
+        put_uleb(&mut blob, 0);
+        put_uleb(&mut blob, 1 << 20);
+        blob.resize(blob.len() + (1 << 20), b'd');
+        for _ in 0..300 {
+            put_uleb(&mut blob, 1);
+            blob.push(b'x');
+        }
+        let why = parse(&covmap_of(&blob), &[]).unwrap_err();
+        assert!(why.contains("joined"), "{why}");
+        // A name whose length overflows.
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, 1);
+        put_uleb(&mut blob, 11);
+        put_uleb(&mut blob, 0);
+        put_uleb(&mut blob, u64::MAX);
+        blob.push(b'x');
+        assert!(parse(&covmap_of(&blob), &[]).is_err());
+
+        let (covmap, _) = sample();
+        let filenames_ref =
+            super::super::names::name_ref(&filenames_blob(&["/work", "src/lib.rs"]));
+        let covfun_of = |data: &[u8]| {
+            let mut covfun = Vec::new();
+            covfun.extend_from_slice(&0x1111u64.to_le_bytes());
+            covfun.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            covfun.extend_from_slice(&0x2222u64.to_le_bytes());
+            covfun.extend_from_slice(&filenames_ref.to_le_bytes());
+            covfun.extend(data);
+            covfun
+        };
+        // u64::MAX files, then u64::MAX expressions.
+        let mut data = Vec::new();
+        put_uleb(&mut data, u64::MAX);
+        put_uleb(&mut data, 1);
+        assert!(parse(&covmap, &covfun_of(&data)).is_err());
+        let mut data = Vec::new();
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, u64::MAX);
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 1);
+        assert!(parse(&covmap, &covfun_of(&data)).is_err());
+        // Expressions that double at every level evaluate in bounded time.
+        let mut data = Vec::new();
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 64);
+        put_uleb(&mut data, (0 << 2) | 1);
+        put_uleb(&mut data, (0 << 2) | 1);
+        for e in 0..63u64 {
+            put_uleb(&mut data, (e << 2) | 3);
+            put_uleb(&mut data, (e << 2) | 3);
+        }
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, (63 << 2) | 3);
+        for v in [1, 1, 0, 2] {
+            put_uleb(&mut data, v);
+        }
+        let mapping = parse(&covmap, &covfun_of(&data)).unwrap();
+        let f = &mapping.functions[0];
+        let started = std::time::Instant::now();
+        // Each level doubles 1: 2^64, saturated, not a count cut short.
+        assert_eq!(f.line_counts(&[1]).into_values().max(), Some(u64::MAX));
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // A region over four billion lines leaves its function out; line numbers
+        // that overflow are errors.
+        for (line_delta, num_lines) in [(1, u64::from(u32::MAX)), (u64::MAX, 0), (u64::MAX, 1)] {
+            let mut data = Vec::new();
+            put_uleb(&mut data, 1);
+            put_uleb(&mut data, 1);
+            put_uleb(&mut data, 0);
+            put_uleb(&mut data, 2);
+            for _ in 0..2 {
+                put_uleb(&mut data, 1);
+                put_uleb(&mut data, line_delta);
+                put_uleb(&mut data, 1);
+                put_uleb(&mut data, num_lines);
+                put_uleb(&mut data, 2);
+            }
+            match parse(&covmap, &covfun_of(&data)) {
+                Ok(m) => assert!(num_lines > MAX_REGION_LINES && m.skipped == 1, "{num_lines}"),
+                Err(_) => assert_eq!(line_delta, u64::MAX),
+            }
+        }
+        // 4096 regions of 2^20 lines each, over every line: more than a function
+        // spans, so the function is left out and the mapping kept.
+        let mut data = Vec::new();
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 0);
+        put_uleb(&mut data, 4096);
+        for _ in 0..4096 {
+            put_uleb(&mut data, 1);
+            put_uleb(&mut data, 1 << 20);
+            put_uleb(&mut data, 1);
+            put_uleb(&mut data, 1 << 20);
+            put_uleb(&mut data, 2);
+        }
+        let mapping = parse(&covmap, &covfun_of(&data)).unwrap();
+        assert_eq!((mapping.functions.len(), mapping.skipped), (0, 1));
+        // 48 such functions, then one of three regions of 2^20 lines: what the 48
+        // were left out for is not charged to the mapping, so the last one is kept.
+        let mut covfun = Vec::new();
+        for _ in 0..48 {
+            covfun.extend(covfun_of(&data));
+            covfun.resize(covfun.len().next_multiple_of(8), 0);
+        }
+        let mut small = Vec::new();
+        for v in [1, 1, 0, 3] {
+            put_uleb(&mut small, v);
+        }
+        for _ in 0..3 {
+            for v in [1, 1 << 20, 1, 1 << 20, 2] {
+                put_uleb(&mut small, v);
+            }
+        }
+        covfun.extend(covfun_of(&small));
+        let mapping = parse(&covmap, &covfun).unwrap();
+        assert_eq!((mapping.functions.len(), mapping.skipped), (1, 48));
     }
 
     #[cfg(ephyra_instrumented)]

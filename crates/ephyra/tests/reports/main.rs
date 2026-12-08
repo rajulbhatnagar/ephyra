@@ -416,6 +416,33 @@ mod worker_reports {
         snapshot("worker_timeout", &report, &[]);
     }
 
+    /// A worker reporting coverage in the wire format, under a fixed table: the report
+    /// names the source, counts the inputs whose coverage it reported wrongly (7: a
+    /// counter outside the table) and the worker processes of the run.
+    #[cfg(feature = "coverage-model")]
+    #[test]
+    fn worker_coverage() {
+        let mut w = sh(r#"
+            src='"source":{"name":"sh (lines)","counts":true},"files":["/app/f.sh"],"t":[[0,"app::small",[1,2]],[0,"app::big",[5,6]],[0,"app::never",[9]]],'
+            while read line; do
+                id=$(echo "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+                x=$(echo "$line" | sed 's/.*"input":\([0-9]*\).*/\1/')
+                if [ "$x" -eq 7 ]; then h='[0,1],[99,1]'
+                elif [ "$x" -lt 5 ]; then h="[0,1],[1,$x]"
+                else h='[2,1],[3,3]'; fi
+                echo "{\"id\":$id,\"output\":$x,\"ephyra\":{\"cov\":{$src\"h\":[$h]}}}"
+                src=''
+            done"#);
+        let mut config =
+            base("worker_coverage").coverage_source(w.coverage_source()).observer(w.observer());
+        config.coverage.enabled = true;
+        config.coverage.targets = vec![ephyra::config::CoverageTarget::new("f.sh", 5..=5)];
+        let report = check(&config, gens::int(0u8..=9), move |x| {
+            let _: u8 = w.call(&x).unwrap_or_else(|f| f.fail());
+        });
+        snapshot("worker_coverage", &report, &[]);
+    }
+
     #[test]
     fn worker_protocol() {
         let mut w = sh(r#"while read line; do echo 'not json'; done"#);

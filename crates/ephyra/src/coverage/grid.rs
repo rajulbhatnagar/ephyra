@@ -6,7 +6,10 @@
 //! sampled inputs, from which a line range can be turned into a new target
 //! and a brief for the agent that will rewrite the generator.
 
-use std::collections::BTreeMap;
+use std::collections::{
+    BTreeMap,
+    BTreeSet,
+};
 
 use super::{
     model::{
@@ -24,6 +27,13 @@ pub(crate) struct Facts<'a> {
     pub filter: &'a str,
     /// Inputs observed.
     pub inputs: u64,
+    /// The coverage source's name (`in-process`).
+    pub source: &'a str,
+    /// Whether execution counts mean anything.
+    pub has_counts: bool,
+    /// Whether the source reports a line only once per run, so the per-input
+    /// counts are not counts of inputs.
+    pub novelty_only: bool,
 }
 
 /// Per-line accumulation over a run for the tracked functions, which
@@ -36,6 +46,8 @@ pub(crate) struct Grid {
     entered: BTreeMap<usize, u64>,
     /// (function, file, line) -> (inputs that executed it, executions).
     lines: BTreeMap<(usize, usize, u32), (u64, u64)>,
+    /// (function, file, line) executed by a call outside the inputs.
+    outside: BTreeSet<(usize, usize, u32)>,
 }
 
 impl Grid {
@@ -46,6 +58,7 @@ impl Grid {
             property_fns: property_fns.to_vec(),
             entered: BTreeMap::new(),
             lines: BTreeMap::new(),
+            outside: BTreeSet::new(),
         })
     }
 
@@ -65,13 +78,34 @@ impl Grid {
                 if count > 0 {
                     let entry = self.lines.entry((fi, file, line)).or_default();
                     entry.0 += 1;
-                    entry.1 += count;
+                    entry.1 = entry.1.saturating_add(count);
                 }
             }
         }
     }
 
-    /// Render the page. `samples` are `(debug, origin, size)`.
+    /// Fold in the delta of a call outside the inputs: its lines count as
+    /// executed, by no input.
+    pub fn credit_run(&mut self, model: &Model, delta: &Delta, selected: &[usize]) {
+        let all = model.functions();
+        let mut values = Vec::new();
+        for &fi in selected {
+            if !delta.fill(&all[fi].counters, &mut values) {
+                continue;
+            }
+            let Some(mapped) = model.mapped(fi) else {
+                continue;
+            };
+            for ((file, line), count) in mapped.line_counts(&values) {
+                if count > 0 {
+                    self.outside.insert((fi, file, line));
+                }
+            }
+        }
+    }
+
+    /// Render the page. `samples` are `(debug, origin, size)`; `text` reads a
+    /// file the model names, for its source lines.
     pub fn render(
         &self,
         model: &Model,
@@ -79,6 +113,7 @@ impl Grid {
         facts: &Facts<'_>,
         targets: &[TargetOutcome],
         samples: &[(String, String, usize)],
+        text: &dyn Fn(&str) -> Option<String>,
     ) -> String {
         use serde_json::json;
         let all = model.functions();
@@ -103,12 +138,20 @@ impl Grid {
             // The lines the function owns, grouped by file (macro
             // expansions can put a few elsewhere).
             let mut per_file: BTreeMap<usize, Vec<serde_json::Value>> = BTreeMap::new();
+            let mut outside = false;
             for ((file, line), _) in mapped.line_counts(&[]) {
                 let (inputs, count) = self.lines.get(&(fi, file, line)).copied().unwrap_or((0, 0));
-                per_file.entry(file).or_default().push(json!([line, inputs, count]));
+                // A fourth element: executed, but only outside the inputs.
+                let row = if inputs == 0 && self.outside.contains(&(fi, file, line)) {
+                    outside = true;
+                    json!([line, inputs, count, 1])
+                } else {
+                    json!([line, inputs, count])
+                };
+                per_file.entry(file).or_default().push(row);
             }
             let entered = self.entered.get(&fi).copied().unwrap_or(0);
-            if entered > 0 {
+            if entered > 0 || outside {
                 reached += 1;
             }
             for (file, lines) in per_file {
@@ -134,7 +177,7 @@ impl Grid {
                 json!({
                     "path": path,
                     "display": super::display_path(path),
-                    "source": source_lines(path),
+                    "source": text(path).map(|t| lines_of(&t)),
                     "functions": functions,
                 })
             })
@@ -165,6 +208,9 @@ impl Grid {
             "tests": facts.tests,
             "inputs": facts.inputs,
             "filter": facts.filter,
+            "source": facts.source,
+            "has_counts": facts.has_counts,
+            "novelty_only": facts.novelty_only,
             "functions_reached": reached,
             "property_fn": property_fn,
             "generated": timestamp(),
@@ -172,7 +218,9 @@ impl Grid {
             "targets": targets_json,
             "samples": samples.iter().map(|(debug, origin, size)| json!({"debug": debug, "origin": origin, "size": size})).collect::<Vec<_>>(),
         });
-        let payload = data.to_string().replace("</", "<\\/");
+        // `<` occurs only inside JSON strings, where `\u003c` means the same: no
+        // name or file text can end the script element or open a comment in it.
+        let payload = data.to_string().replace('<', "\\u003c");
         include_str!("grid.html").replacen("__EPHYRA_DATA__", &payload, 1).replacen(
             "<title>ephyra coverage</title>",
             &format!("<title>ephyra coverage: {}</title>", escape(facts.property)),
@@ -189,13 +237,18 @@ fn module_of(name: &str) -> String {
     }
 }
 
-/// Source lines of a file when it can be read and is not huge.
-fn source_lines(path: &str) -> Option<Vec<String>> {
+/// The text of a file the compiler recorded, when it can be read and is not
+/// huge: the in-process reader of source for the page.
+pub(crate) fn compiled_source(path: &str) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     if text.len() > 2_000_000 {
         return None;
     }
-    Some(text.lines().map(|l| l.to_string()).collect())
+    Some(text)
+}
+
+fn lines_of(text: &str) -> Vec<String> {
+    text.lines().map(|l| l.to_string()).collect()
 }
 
 /// The current time as `YYYY-MM-DD HH:MM UTC`.

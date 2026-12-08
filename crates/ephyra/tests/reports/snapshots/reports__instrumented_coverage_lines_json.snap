@@ -611,7 +611,9 @@ expression: "serde_json::to_string_pretty(&report).expect(\"report serializes\")
         ]
       ]
     },
-    "targets": []
+    "targets": [],
+    "source": "in-process",
+    "has_counts": true
   },
   "profraw": null,
   "coverage_html": null,

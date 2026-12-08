@@ -106,6 +106,17 @@
 //! every condition separately; nothing else changes. Use it when a bug hides
 //! in a condition that is evaluated on every run but decided differently.
 //!
+//! # Coverage sources
+//!
+//! Coverage need not come from this binary's counters: a [`CoverageSource`]
+//! ([`source`]) supplies a model and per-input deltas from elsewhere, such as
+//! a worker process that reports the lines each request ran ([`wire`]). Set
+//! one with `Config::coverage_source`; the report then names it on its
+//! `coverage source:` line (in-process coverage reads `in-process`), and an
+//! uninstrumented binary can use one with `coverage-model` alone. A worker
+//! built with LLVM coverage is read from its own counters, in continuous mode,
+//! with `WorkerSpec::llvm_coverage` (features `worker` and `coverage`).
+//!
 //! # Features
 //!
 //! `coverage` is `coverage-model` plus the in-process reader of this
@@ -122,6 +133,8 @@
 pub(crate) mod counters;
 pub(crate) mod grid;
 pub(crate) mod in_process;
+#[cfg(all(feature = "coverage", feature = "worker", target_os = "linux"))]
+pub(crate) mod llvm_child;
 pub(crate) mod locate;
 #[cfg(feature = "coverage")]
 pub(crate) mod mapping;
@@ -129,8 +142,13 @@ pub(crate) mod model;
 #[cfg(feature = "coverage")]
 #[cfg_attr(not(ephyra_instrumented), allow(dead_code))]
 mod names;
+#[cfg(feature = "coverage")]
+#[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+pub(crate) mod profraw;
+pub mod source;
 pub(crate) mod targets;
 pub(crate) mod tracker;
+pub mod wire;
 
 pub(crate) use {
     in_process::{
@@ -177,6 +195,13 @@ pub use {
     model::{
         Delta,
         Function,
+        LineTable,
+        Model,
+    },
+    source::{
+        CaseCoverage,
+        CoverageSource,
+        SourceInfo,
     },
     targets::TargetOutcome,
     tracker::Summary,

@@ -1,0 +1,24 @@
+{
+ "id": "unbracketed-coverage-credited-to-a-case",
+ "title": "Coverage a source reports between inputs is credited to the next input as well as to the run",
+ "class": "report-coverage-source",
+ "symptom": "wrong-result",
+ "issue": null,
+ "cause": "begin_case handed the run what was pending but kept it, so the next end_case returned it again as the input's own hits",
+ "reported_by": "(injected, never shipped)",
+ "fixed_by": "never shipped",
+ "oracles": [
+  {
+   "target": "test:report_contract",
+   "name": "source::what_a_coverage_report_says_is_true",
+   "features": "coverage-model"
+  }
+ ],
+ "regression": [
+  {
+   "target": "lib",
+   "features": "coverage-model",
+   "name": "coverage::wire::tests::unbracketed_hits_are_the_runs"
+  }
+ ]
+}

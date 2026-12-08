@@ -168,6 +168,48 @@ All notable changes to `ephyra` are documented here. The format follows
   environment, and its whole group is killed on failure; it dies with the
   thread that spawned it, and a later run reports any worker that outlived
   its parent. New dependency: `libc` (unix, optional).
+- Coverage sources (feature `coverage-model`): `Config::coverage_source` takes
+  a run's per-input coverage from a `coverage::CoverageSource` instead of this
+  binary's LLVM counters, and the tracker, the targets, guided search, fault
+  localization and the grid read it as they read in-process coverage. Coverage
+  of calls the runner did not bracket (the flakiness rerun, a hand-written
+  loop) is the run's, never an input's; an input whose coverage was lost is
+  counted (`missing coverage: N inputs`, JSON `coverage.missing`) and skipped.
+  The report names the source (`coverage source: ...`, JSON `coverage.source`,
+  `coverage.has_counts`, `coverage.novelty_only`); in-process coverage says
+  `in-process`. `coverage::LineTable` builds a growing line model.
+- Worker coverage (features `worker` and `coverage-model`):
+  `Worker::coverage_source()` reads the lines each request ran from the reserved
+  `ephyra` key of the reply, in the generic wire format of `coverage::wire`.
+  The worker is not trusted: counters are checked against its table, counts
+  saturate, the table is capped, names are escaped and bounded. The grid shows
+  file contents only below `WorkerSpec::source_roots` (no dot components, no
+  links, regular files up to 2 MB). `Worker::observer()`, passed to
+  `Config::observer`, adds `worker: S spawns, C crashes, T timeouts` (JSON
+  `worker`) to the report; `WorkerStats` counts crashes and timeouts.
+- LLVM child coverage (features `worker` and `coverage`):
+  `WorkerSpec::llvm_coverage(binary)` runs a worker built with LLVM coverage in
+  continuous mode and reads its counters from the profile file each process
+  writes, only over the run's selection, so the worker runs no ephyra code:
+  regions, counts, targets, fault localization and the grid, with a crashing
+  input keeping what it ran. A process's counters are read once it is
+  blocked reading its next request (Linux's `/proc/<pid>/syscall`), so what
+  it runs after a reply is the input's, and its startup is the run's. Raw
+  profile versions 10 and 11 are read (LLVM 19 to 23); another is refused
+  with a warning, and every counter range is checked inside its section.
+  `CoverageSource::select` tells a source the counters a run reads.
+- The coverage mapping and profile names of a binary are read as untrusted:
+  a names chunk or filenames table inflates no further than its declared
+  size (names: at most 1 GiB in all), counts and sizes are checked against
+  the bytes they describe, file names take at most 256 MiB, a region spans
+  at most 2^20 lines (a function whose regions span more than 2^22 in all,
+  or past 2^27 for the binary, is left without regions), and a counter
+  expression evaluates each of its terms once (a cyclic one counts 0).
+- `ephyra worker-shim python` writes `ephyra_worker.py`, a Python worker that
+  answers requests and reports their line coverage through `sys.monitoring`
+  (Python 3.12 or later): per request, or with `EPHYRA_SHIM_COVERAGE=novelty`
+  each line once per worker, near free but with no per-input counts or fault
+  localization.
 - `#[ephyra(max_depth = N)]` on a type with `#[derive(Arbitrary)]` bounds a
   recursive type (fields `Box<Self>`, `Vec<Self>` or `Option<Box<Self>>`): at
   depth `N` a variant with a `Box<Self>` field is not chosen, a `Vec<Self>`

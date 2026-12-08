@@ -244,6 +244,7 @@ Health warnings worth acting on (`report.health[i].kind`):
 | `signature_panicked`, `mutator_panicked` | `Config::signature`, or the mutator during localization, panicked; the report goes on without it |
 | `cover` | A `cover(cond, label)` share was below 5% |
 | `coverage_plateau` | Coverage stopped growing: the generator is too narrow |
+| `coverage_missing`, `coverage_source` | A coverage source lost some inputs' coverage, or had a problem of its own (its model changed, its table filled) |
 | `slow_generation` | Generation dominates the time |
 | `config_env` | An `EPHYRA_*` variable has a bad value |
 | `replay_discarded` | The generator or the property discarded the `EPHYRA_REPLAY` input, so the replay tested nothing |
@@ -363,6 +364,32 @@ on stdout: `{"id":1,"seed":...,"deadline_ms":...,"input":...}` in,
 | `worker.warnings()`, `worker.stats()`, `worker.leftovers()` | What was not blamed on an input (deaths or stray output between requests, a failure a fresh worker did not repeat), counts, workers an earlier run left |
 | `worker::seed_of(&input)` | The request's `seed`: FNV-1a over the canonical JSON |
 
+### Coverage from a worker (features `worker` and `coverage-model`)
+
+```rust,ignore
+let mut worker = Worker::spawn(WorkerSpec::new("python3").args(["worker.py"]).source_roots(["src"]))?;
+let config = Config::default()
+    .coverage_source(worker.coverage_source()) // the lines each request ran
+    .observer(worker.observer());               // `worker: S spawns, C crashes, T timeouts`
+let report = check(&config, my_gen(), move |x| { let _: Value = worker.call(&x).unwrap_or_else(|f| f.fail()); });
+```
+
+The worker reports coverage in the reply's `ephyra` key (format: `ephyra::coverage::wire`):
+`{"id":1,"output":...,"ephyra":{"cov":{"files":[..],"t":[[file,"mod::fn",[lines]]],"h":[[counter,count]]},"at":{"file":..,"line":..}}}`.
+`ephyra worker-shim python` writes `ephyra_worker.py`, which does this for Python 3.12+
+(`ephyra_worker.serve(handle, targets=[mymodule])`). The report gains `coverage source:` and
+`missing coverage:` lines; targets, guided search, fault localization and the grid work as
+in-process. The grid shows a file's text only below `source_roots`. Any other source:
+implement `ephyra::coverage::CoverageSource` and pass it to `Config::coverage_source`.
+
+A C, C++ or Rust worker built with LLVM coverage needs no code of ephyra's (feature
+`coverage` too): `WorkerSpec::new("./child").llvm_coverage("./child")` runs it in
+continuous mode and reads its own counters per input (`coverage source: llvm child
+(regions)`, with counts). Build it with `-C instrument-coverage -C
+llvm-args=-runtime-counter-relocation` (rustc) or `-fprofile-instr-generate
+-fcoverage-mapping -mllvm -runtime-counter-relocation` (clang). Raw profile versions 10
+and 11 (LLVM 19 to 23) are read; another is refused with a `coverage_source` warning.
+
 ## The `ephyra` command
 
 `cargo install ephyra-cli`.
@@ -373,6 +400,7 @@ on stdout: `{"id":1,"seed":...,"deadline_ms":...,"input":...}` in,
 | `ephyra check` | Verifies every `#[ephyra::generator]` and every strategy of a property that can discard: values satisfy the predicate, shrink candidates and mutants stay valid, shrink chains settle, metrics are finite. Exit 0 passed, 1 failed, 2 work left. `--list` shows what it found. |
 | `ephyra test` | Runs the suite with artifacts in `.ephyra/` |
 | `ephyra visualize` | A local page for exploring and rerunning runs |
+| `ephyra worker-shim python [--out DIR] [--force]` | Writes `ephyra_worker.py`, the Python worker with line coverage |
 
 The CLI instruments builds by default; pass `--no-instrument`, or set
 `LLVM_PROFILE_FILE`, if that gets in the way.

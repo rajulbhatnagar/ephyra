@@ -329,6 +329,27 @@ pub struct CausalJump {
     pub after: f64,
 }
 
+/// What the workers a run drove did during it, as their
+/// [observers](crate::Config::observer) counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json", derive(serde::Serialize))]
+#[non_exhaustive]
+pub struct WorkerSummary {
+    /// Worker processes started.
+    pub spawns: u64,
+    /// Requests during which a worker died.
+    pub crashes: u64,
+    /// Requests a worker did not answer in time.
+    pub timeouts: u64,
+}
+
+impl WorkerSummary {
+    /// The counts `spawns`, `crashes` and `timeouts`.
+    pub fn new(spawns: u64, crashes: u64, timeouts: u64) -> Self {
+        WorkerSummary { spawns, crashes, timeouts }
+    }
+}
+
 /// How a run was started, read from the environment cargo gives a test or
 /// example when it runs it: enough for `ephyra visualize` to run the same
 /// property again with `cargo test -p <package> --tests -- <test> --exact`
@@ -453,6 +474,10 @@ pub struct Report {
     #[cfg(feature = "coverage-model")]
     #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
     pub locate: Option<crate::coverage::Locate>,
+    /// What the run's workers did, when an [observer](crate::Config::observer)
+    /// counted it.
+    #[cfg_attr(feature = "json", serde(skip_serializing_if = "Option::is_none"))]
+    pub worker: Option<WorkerSummary>,
     /// Path of the profraw written for `llvm-cov`, when requested.
     pub profraw: Option<PathBuf>,
     /// Path of the coverage grid page, when `Config::coverage.html` is set.
@@ -505,6 +530,7 @@ impl Report {
             coverage: None,
             #[cfg(feature = "coverage-model")]
             locate: None,
+            worker: None,
             profraw: None,
             coverage_html: None,
             run: None,

@@ -194,6 +194,13 @@ impl fmt::Display for Report {
         if let Some(coverage) = &self.coverage {
             coverage.write_report(f)?;
         }
+        if let Some(worker) = &self.worker {
+            writeln!(
+                f,
+                "  worker: {} spawns, {} crashes, {} timeouts",
+                worker.spawns, worker.crashes, worker.timeouts
+            )?;
+        }
         if let Some(profraw) = &self.profraw {
             writeln!(f, "  profraw written to {}", profraw.display())?;
         }

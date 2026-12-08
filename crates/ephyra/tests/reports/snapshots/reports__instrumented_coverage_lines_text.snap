@@ -3,6 +3,7 @@ source: crates/ephyra/tests/reports/main.rs
 expression: report.to_string()
 ---
 ephyra: ok, 200 tests passed (127 distinct, 0 discarded) in [time], seed 24301
+  coverage source: in-process
   coverage: 2 of 2 functions in `reports::planted` reached, 5 of 5 counters
   timing: property median [time], p90 [time], max [time]; generation median [time], p90 [time], max [time]
     slowest input: [input]

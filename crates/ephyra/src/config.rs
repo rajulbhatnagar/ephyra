@@ -174,6 +174,95 @@ pub struct Config {
     pub regressions: RegressionsConfig,
     /// Report rendering.
     pub report: ReportConfig,
+    /// What reports on the run besides the runner: a worker's counts of
+    /// spawns, crashes and timeouts (`Worker::observer`). Not read from JSON.
+    /// Default none.
+    #[cfg_attr(feature = "json", serde(skip))]
+    pub observers: Vec<Observer>,
+}
+
+/// A coverage source for a run, set with `Config::coverage_source`: a shared
+/// handle to a `coverage::CoverageSource` (both with the `coverage-model`
+/// feature). Two are equal when they are the same source. Without the
+/// `coverage-model` feature there is none.
+#[derive(Clone)]
+pub struct SourceHandle(
+    #[cfg(feature = "coverage-model")] pub(crate) Arc<dyn crate::coverage::CoverageSource>,
+    #[cfg(not(feature = "coverage-model"))] std::convert::Infallible,
+);
+
+#[cfg(feature = "coverage-model")]
+impl SourceHandle {
+    /// A handle to `source`.
+    pub fn new(source: Arc<dyn crate::coverage::CoverageSource>) -> Self {
+        SourceHandle(source)
+    }
+}
+
+impl fmt::Debug for SourceHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(feature = "coverage-model")]
+        {
+            write!(f, "SourceHandle({:?})", self.0.info().name)
+        }
+        #[cfg(not(feature = "coverage-model"))]
+        {
+            let _ = f;
+            match self.0 {}
+        }
+    }
+}
+
+impl PartialEq for SourceHandle {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(feature = "coverage-model")]
+        {
+            Arc::ptr_eq(&self.0, &other.0)
+        }
+        #[cfg(not(feature = "coverage-model"))]
+        {
+            let _ = other;
+            match self.0 {}
+        }
+    }
+}
+
+/// Something that reports on a run besides the runner, registered with
+/// [`Config::observer`]: told when a run starts, asked what to add to the
+/// report when it ends.
+pub trait RunObserver: Send + Sync {
+    /// A run starts: what [`worker`](Self::worker) counts begins now.
+    fn start_run(&self) {}
+
+    /// A worker's counts since the run started, for the report's `worker:`
+    /// line. Default none.
+    fn worker(&self) -> Option<crate::report::WorkerSummary> {
+        None
+    }
+}
+
+/// A shared handle to a [`RunObserver`]. Two are equal when they are the same
+/// observer.
+#[derive(Clone)]
+pub struct Observer(pub(crate) Arc<dyn RunObserver>);
+
+impl Observer {
+    /// A handle to `observer`.
+    pub fn new(observer: Arc<dyn RunObserver>) -> Self {
+        Observer(observer)
+    }
+}
+
+impl fmt::Debug for Observer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Observer(..)")
+    }
+}
+
+impl PartialEq for Observer {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// A function naming failures, set with [`Config::signature`]. Two are
@@ -295,6 +384,13 @@ pub struct CoverageConfig {
     /// grid (modules, files, functions, lines) with the targets and samples,
     /// from which a range can be turned into a new target. Default none.
     pub html: Option<PathBuf>,
+    /// Where coverage comes from instead of this binary's own counters (see
+    /// the `coverage::source` module): a worker's coverage, say. With one,
+    /// coverage needs neither the `coverage` feature nor an instrumented
+    /// build, and an empty [`filter`](Self::filter) tracks everything the
+    /// source reports. Not read from JSON. Default none.
+    #[cfg_attr(feature = "json", serde(skip))]
+    pub source: Option<SourceHandle>,
 }
 
 /// A source range for coverage-guided search to reach. `file` is matched
@@ -372,6 +468,7 @@ impl Default for CoverageConfig {
             targets: Vec::new(),
             targets_file: Some(PathBuf::from(".ephyra/targets.jsonl")),
             html: None,
+            source: None,
         }
     }
 }
@@ -461,6 +558,7 @@ impl Default for Config {
             locate: LocateConfig::default(),
             regressions: RegressionsConfig::default(),
             report: ReportConfig::default(),
+            observers: Vec::new(),
         }
     }
 }
@@ -609,6 +707,23 @@ impl Config {
         self
     }
 
+    /// Take coverage from `source` (see
+    /// [`CoverageConfig::source`](CoverageConfig::source)), such as a
+    /// worker's `Worker::coverage_source`.
+    #[cfg(feature = "coverage-model")]
+    pub fn coverage_source(mut self, source: SourceHandle) -> Self {
+        self.coverage.source = Some(source);
+        self
+    }
+
+    /// Add `observer` to [`observers`](Self::observers), such as a worker's
+    /// `Worker::observer`, so the report counts its spawns, crashes and
+    /// timeouts.
+    pub fn observer(mut self, observer: Observer) -> Self {
+        self.observers.push(observer);
+        self
+    }
+
     /// Disable shrinking.
     pub fn no_shrink(mut self) -> Self {
         self.shrink.enabled = false;
@@ -643,8 +758,10 @@ impl Config {
     #[cfg(feature = "json")]
     fn with_json(&self, json: &str) -> Result<Self, serde_json::Error> {
         let mut parsed = Self::from_json(json)?;
-        // Serde skips the callback even if the file has a `signature` key.
+        // Serde skips the callbacks and handles even if the file names them.
         parsed.signature = self.signature.clone();
+        parsed.observers = self.observers.clone();
+        parsed.coverage.source = self.coverage.source.clone();
         let mut config = self.clone();
         config.overlay(parsed, &serde_json::from_str(json)?)?;
         Ok(config)
@@ -793,12 +910,14 @@ macro_rules! overlay {
 overlay! {
     Config {
         tests, budget_ms, seed, max_size, max_discard_ratio, timeout_ms, filter_max_attempts,
-        name, replay, failures, signature;
+        name, replay, failures, signature, observers;
         shrink, target, coverage, locate, regressions, report
     }
     ShrinkConfig { enabled, max_steps, timeout_ms }
     TargetConfig { tests, pool_size, energy, explore }
-    CoverageConfig { enabled, filter, guided, profraw_dir, min_cover, targets, targets_file, html }
+    CoverageConfig {
+        enabled, filter, guided, profraw_dir, min_cover, targets, targets_file, html, source
+    }
     LocateConfig { enabled, neighbourhood, top }
     RegressionsConfig { dir, save, replay }
     ReportConfig { truncate_debug_at, json_path, samples, observations }

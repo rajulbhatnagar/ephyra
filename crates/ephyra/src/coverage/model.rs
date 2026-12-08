@@ -8,11 +8,17 @@
 //! [`Model`] and the [`Delta`] of each input, and nothing else, so they
 //! work the same whatever produced the model. The in-process reader under
 //! the `coverage` feature builds one from the running binary's profile
-//! data and coverage mapping.
+//! data and coverage mapping; a [`LineTable`] builds one of source lines,
+//! one counter per line, for a [`CoverageSource`](super::CoverageSource)
+//! outside the process.
 
 use std::{
-    collections::BTreeMap,
+    collections::{
+        BTreeMap,
+        HashMap,
+    },
     ops::Range,
+    sync::Arc,
 };
 
 /// Counters that increased between two snapshots, as `(index, increment)`.
@@ -22,6 +28,21 @@ pub struct Delta {
 }
 
 impl Delta {
+    /// A delta from `(index, increment)` pairs in any order: increments of
+    /// the same index are added (saturating), and zero increments dropped.
+    pub fn new(hits: impl IntoIterator<Item = (usize, u64)>) -> Delta {
+        let mut hits: Vec<(usize, u64)> = hits.into_iter().filter(|&(_, n)| n > 0).collect();
+        hits.sort_unstable_by_key(|&(i, _)| i);
+        hits.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                kept.1 = kept.1.saturating_add(later.1);
+            }
+            same
+        });
+        Delta { hits }
+    }
+
     /// A delta from `(index, increment)` pairs sorted by index, each index
     /// once and each increment nonzero.
     #[cfg_attr(not(feature = "coverage"), allow(dead_code))]
@@ -180,8 +201,15 @@ pub(crate) struct MappedFunction {
 
 impl MappedFunction {
     /// Evaluate a counter over the function's counter values.
+    #[cfg(test)]
     pub fn eval(&self, counter: Counter, values: &[u64]) -> u64 {
-        self.eval_at(counter, values, 0)
+        self.evaluator(values).eval(counter)
+    }
+
+    /// An evaluator of counters over `values` that evaluates each expression
+    /// once, for evaluating many counters over the same values.
+    pub fn evaluator<'a>(&'a self, values: &'a [u64]) -> Evaluator<'a> {
+        Evaluator { function: self, values, memo: vec![Slot::Unknown; 2 * self.expressions.len()] }
     }
 
     /// The count of every line the function's code covers, as
@@ -193,11 +221,12 @@ impl MappedFunction {
         // (count, region span in lines, region span in columns) per line;
         // a smaller span wins.
         let mut lines: BTreeMap<(usize, u32), (u64, u32, u32)> = BTreeMap::new();
+        let mut eval = self.evaluator(values);
         for region in &self.regions {
             let count = match region.kind {
-                Kind::Code => self.eval(region.counter, values),
+                Kind::Code => eval.eval(region.counter),
                 Kind::Branch => {
-                    self.eval(region.counter, values) + self.eval(region.false_counter, values)
+                    eval.eval(region.counter).saturating_add(eval.eval(region.false_counter))
                 },
                 _ => continue,
             };
@@ -216,33 +245,99 @@ impl MappedFunction {
         }
         lines.into_iter().map(|(key, (count, _, _))| (key, count)).collect()
     }
+}
 
-    fn eval_at(&self, counter: Counter, values: &[u64], depth: usize) -> u64 {
-        if depth > 4096 {
-            return 0;
+/// What [`Evaluator`] knows of one expression's value.
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    Unknown,
+    /// Being evaluated: an expression that reaches it again is cyclic.
+    Visiting,
+    Done(u64),
+}
+
+/// Evaluates a function's counters over one set of counter values; see
+/// [`MappedFunction::evaluator`]. Each expression is evaluated once, without
+/// recursion, so an expression DAG that doubles at every level costs its
+/// size; an operand that makes an expression cyclic (a corrupt mapping)
+/// counts 0, and so does an expression or a counter that does not exist.
+pub(crate) struct Evaluator<'a> {
+    function: &'a MappedFunction,
+    values: &'a [u64],
+    /// By expression `i`: `2 i` subtracts, `2 i + 1` adds.
+    memo: Vec<Slot>,
+}
+
+impl Evaluator<'_> {
+    /// `counter`'s value.
+    pub fn eval(&mut self, counter: Counter) -> u64 {
+        match self.slot(counter) {
+            Some(slot) => {
+                self.evaluate(slot);
+                self.operand(counter)
+            },
+            None => self.operand(counter),
         }
+    }
+
+    /// The memo slot of an expression counter, when the expression exists.
+    fn slot(&self, counter: Counter) -> Option<usize> {
+        let (i, add) = match counter {
+            Counter::Sub(i) => (i as usize, 0),
+            Counter::Add(i) => (i as usize, 1),
+            _ => return None,
+        };
+        (i < self.function.expressions.len()).then_some(2 * i + add)
+    }
+
+    /// `counter`'s value as known now: an expression not done yet counts 0.
+    fn operand(&self, counter: Counter) -> u64 {
         match counter {
             Counter::Zero => 0,
-            Counter::Ref(i) => values.get(i as usize).copied().unwrap_or(0),
-            Counter::Add(i) | Counter::Sub(i) => {
-                let Some(&(l, r)) = self.expressions.get(i as usize) else {
-                    return 0;
-                };
-                let (l, r) =
-                    (self.eval_at(l, values, depth + 1), self.eval_at(r, values, depth + 1));
-                if matches!(counter, Counter::Add(_)) {
-                    l.saturating_add(r)
-                } else {
-                    l.saturating_sub(r)
+            Counter::Ref(i) => self.values.get(i as usize).copied().unwrap_or(0),
+            _ => {
+                match self.slot(counter).map(|s| self.memo[s]) {
+                    Some(Slot::Done(v)) => v,
+                    _ => 0,
                 }
             },
+        }
+    }
+
+    /// Evaluate the expression in `root` and every one it depends on, depth
+    /// first with a stack of its own.
+    fn evaluate(&mut self, root: usize) {
+        let mut stack = vec![(root, false)];
+        while let Some((slot, expanded)) = stack.pop() {
+            let (l, r) = self.function.expressions[slot / 2];
+            match (self.memo[slot], expanded) {
+                (Slot::Done(_), _) => {},
+                // Reached again from below itself: a cycle, broken here.
+                (Slot::Visiting, false) => {},
+                (Slot::Unknown, _) => {
+                    self.memo[slot] = Slot::Visiting;
+                    stack.push((slot, true));
+                    for operand in [l, r] {
+                        if let Some(s) = self.slot(operand)
+                            && !matches!(self.memo[s], Slot::Done(_))
+                        {
+                            stack.push((s, false));
+                        }
+                    }
+                },
+                (Slot::Visiting, true) => {
+                    let (l, r) = (self.operand(l), self.operand(r));
+                    let v = if slot % 2 == 1 { l.saturating_add(r) } else { l.saturating_sub(r) };
+                    self.memo[slot] = Slot::Done(v);
+                },
+            }
         }
     }
 }
 
 /// Which source regions the model's functions stand for: the file names
 /// and, per function, its regions when they are known.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SourceMap {
     /// Every file name a region refers to.
     files: Vec<String>,
@@ -271,9 +366,11 @@ impl SourceMap {
 }
 
 /// The coverage model: every instrumented function with its counters and,
-/// when the source mapping is known, its regions.
-#[derive(Debug, Default)]
-pub(crate) struct Model {
+/// when the source mapping is known, its regions. What a run's tracker,
+/// targets, fault localization and grid read; opaque, built by the
+/// in-process reader or by a [`LineTable`].
+#[derive(Clone, Debug, Default)]
+pub struct Model {
     functions: Vec<Function>,
     map: Option<SourceMap>,
 }
@@ -294,8 +391,8 @@ impl Model {
         Model { functions, map }
     }
 
-    /// The instrumented functions.
-    pub(crate) fn functions(&self) -> &[Function] {
+    /// The instrumented functions, in counter order.
+    pub fn functions(&self) -> &[Function] {
         &self.functions
     }
 
@@ -310,6 +407,100 @@ impl Model {
     pub(crate) fn mapped(&self, index: usize) -> Option<&MappedFunction> {
         let map = self.map.as_ref()?;
         map.of.get(index).copied().flatten().map(|b| &map.bodies[b])
+    }
+}
+
+/// A model of source lines that grows: each function added gets one
+/// counter per line, after every counter added before, so a model taken
+/// earlier is a prefix of a later one. What a coverage source outside the
+/// process (a worker that reports the lines it ran) builds its model with.
+///
+/// ```
+/// use ephyra::coverage::LineTable;
+///
+/// let mut table = LineTable::new();
+/// let parse = table.add("/src/parse.py", "parse::parse", &[3, 4, 7]);
+/// assert_eq!(parse, 0..3);
+/// let model = table.model();
+/// assert_eq!(model.functions()[0].name, "parse::parse");
+/// assert_eq!(table.add("/src/parse.py", "parse::helper", &[10]), 3..4);
+/// // The model taken before is unchanged; a new one has both functions.
+/// assert_eq!((model.functions().len(), table.model().functions().len()), (1, 2));
+/// ```
+#[derive(Clone, Debug)]
+pub struct LineTable {
+    model: Arc<Model>,
+    counters: usize,
+    file_ids: HashMap<String, usize>,
+}
+
+impl Default for LineTable {
+    fn default() -> Self {
+        LineTable::new()
+    }
+}
+
+impl LineTable {
+    /// An empty table, with a source map (so lines, targets and the grid
+    /// work as functions are added).
+    pub fn new() -> Self {
+        let model = Model { functions: Vec::new(), map: Some(SourceMap::default()) };
+        LineTable { model: Arc::new(model), counters: 0, file_ids: HashMap::new() }
+    }
+
+    /// Add the function `name` of `file` with `lines`, one counter each, in
+    /// the order given; returns its counters.
+    pub fn add(&mut self, file: &str, name: &str, lines: &[u32]) -> Range<usize> {
+        let next_file = self.file_ids.len();
+        let file_id = *self.file_ids.entry(file.to_string()).or_insert(next_file);
+        let counters = self.counters..self.counters + lines.len();
+        self.counters = counters.end;
+        let model = Arc::make_mut(&mut self.model);
+        let map = model.map.get_or_insert_with(SourceMap::default);
+        if file_id == map.files.len() {
+            map.files.push(file.to_string());
+        }
+        let regions = lines
+            .iter()
+            .enumerate()
+            .map(|(i, &line)| {
+                Region {
+                    kind: Kind::Code,
+                    file: file_id,
+                    start_line: line,
+                    start_col: 1,
+                    end_line: line,
+                    end_col: u32::MAX,
+                    counter: Counter::Ref(i as u32),
+                    false_counter: Counter::Zero,
+                }
+            })
+            .collect();
+        map.of.push(Some(map.bodies.len()));
+        map.bodies.push(MappedFunction { expressions: Vec::new(), regions });
+        model.functions.push(Function::named(name, counters.clone()));
+        counters
+    }
+
+    /// Counters (lines) in the table.
+    pub fn counters(&self) -> usize {
+        self.counters
+    }
+
+    /// Distinct files in the table.
+    pub fn files(&self) -> usize {
+        self.file_ids.len()
+    }
+
+    /// Functions in the table.
+    pub fn functions(&self) -> usize {
+        self.model.functions.len()
+    }
+
+    /// The model of everything added so far. Taking it is cheap; the next
+    /// [`add`](Self::add) after it copies the table once.
+    pub fn model(&self) -> Arc<Model> {
+        Arc::clone(&self.model)
     }
 }
 
@@ -361,6 +552,24 @@ mod tests {
     /// The consumers read nothing but the model and the deltas they are
     /// given, so a model built by hand drives them without the in-process
     /// reader.
+    /// An expression that refers to itself (a corrupt mapping) reads its cyclic
+    /// operand as 0; one that does not exist reads 0.
+    #[test]
+    fn cyclic_and_missing_expressions_count_zero() {
+        let f = MappedFunction {
+            expressions: vec![
+                (Counter::Add(0), Counter::Ref(0)),
+                (Counter::Sub(1), Counter::Ref(1)),
+            ],
+            regions: Vec::new(),
+        };
+        assert_eq!(f.eval(Counter::Add(0), &[3, 4]), 3);
+        assert_eq!(f.eval(Counter::Sub(1), &[3, 4]), 0);
+        assert_eq!(f.eval(Counter::Add(7), &[3, 4]), 0);
+        let mut eval = f.evaluator(&[3, 4]);
+        assert_eq!((eval.eval(Counter::Add(0)), eval.eval(Counter::Ref(1))), (3, 4));
+    }
+
     #[test]
     fn the_consumers_read_only_the_model() {
         let model = model(true);

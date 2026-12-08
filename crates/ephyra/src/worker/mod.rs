@@ -130,6 +130,10 @@ use std::{
         Command,
         Stdio,
     },
+    sync::{
+        Arc,
+        Mutex,
+    },
     time::{
         Duration,
         Instant,
@@ -268,6 +272,9 @@ pub struct WorkerSpec {
     stderr_tail: usize,
     max_message: usize,
     state_dir: Option<PathBuf>,
+    source_roots: Vec<PathBuf>,
+    #[cfg(feature = "coverage")]
+    llvm_binary: Option<PathBuf>,
 }
 
 impl WorkerSpec {
@@ -289,6 +296,9 @@ impl WorkerSpec {
             stderr_tail: 4096,
             max_message: 1 << 20,
             state_dir: Some(PathBuf::from(".ephyra/workers")),
+            source_roots: Vec::new(),
+            #[cfg(feature = "coverage")]
+            llvm_binary: None,
         }
     }
 
@@ -358,6 +368,67 @@ impl WorkerSpec {
         self.state_dir = dir;
         self
     }
+
+    /// Directories whose files the coverage grid may show the contents of, for the
+    /// files the worker's coverage names. Default none: the grid shows file names
+    /// without contents, since a worker could name any file (the repository's `.env`,
+    /// say). A file is read only when its path lies below one of these, no component
+    /// below the root starts with a dot (`.git`, `.env`, `..`; a lone `.` is dropped
+    /// first, as paths do), no component is a link (each is opened without following
+    /// links), it is a regular file, it is at most 2 MB and it is UTF-8.
+    /// A relative root is resolved against this process's working directory at spawn,
+    /// and a root matches the worker's file names both as given and with its own links
+    /// resolved; a relative file name from the worker is resolved against the worker's
+    /// working directory.
+    pub fn source_roots<P: Into<PathBuf>>(mut self, roots: impl IntoIterator<Item = P>) -> Self {
+        self.source_roots.extend(roots.into_iter().map(Into::into));
+        self
+    }
+
+    /// Read the worker's coverage from its own LLVM counters, in continuous mode:
+    /// [`Worker::coverage_source`] then reports the regions each input ran, with
+    /// counts, and the worker runs no ephyra code. `binary` is the instrumented
+    /// program the worker runs (the program itself, or what it `exec`s, so the
+    /// process keeps its pid); its coverage mapping and names are read from it.
+    /// It is found as the program is: a relative path with a directory part
+    /// from the worker's [working directory](Self::cwd), a bare name on `PATH`.
+    /// Needs the `coverage` feature.
+    ///
+    /// Build the binary with `-C instrument-coverage -C
+    /// llvm-args=-runtime-counter-relocation` (rustc), or `-fprofile-instr-generate
+    /// -fcoverage-mapping -mllvm -runtime-counter-relocation` (clang; not tried by
+    /// ephyra's tests). Its raw profile must be version 10 (LLVM 19 to 22) or 11
+    /// (LLVM 23); another version is refused, with a warning in the report, and
+    /// every input's coverage is then missing.
+    ///
+    /// Each worker process writes its counters to `w-<pid>.profraw` in a fresh
+    /// directory under the system's temporary directory (`LLVM_PROFILE_FILE` is set
+    /// to it, over any value the [environment](Self::env) gives). A process's file
+    /// is deleted when the next process starts, and the directory when the
+    /// [`Worker`] is dropped. Only the counters of the functions the run selects
+    /// (`Config::coverage.filter`) are read for each input, so a narrow filter
+    /// keeps a large binary cheap.
+    ///
+    /// What a process runs before its first request is the run's, not an input's,
+    /// whenever it starts: each process's counters are read once it waits for its
+    /// first request. After a reply, the counters are read once the process is
+    /// blocked reading its next request (Linux's `/proc/<pid>/syscall` shows it),
+    /// so what it runs after the reply is the input's. A crashing input keeps what
+    /// it ran: the counters are in the file. What a request that the worker retries
+    /// on a fresh process ran on the first is the run's. Threads of the worker that
+    /// run between requests are credited to the run; a worker that forks shares its
+    /// counters with its children. A worker whose main thread waits for requests
+    /// other than in a read of its stdin or a poll (a JVM, a thread parked on a
+    /// futex) is never seen idle: the first two processes are each waited for up to
+    /// the startup timeout (at least 2 s, at most 10 minutes), then no process is
+    /// waited for, with a warning. A process is waited for to write its profile up to
+    /// the startup timeout (at most 60 s); once two in a row wrote none, 1 s only for
+    /// a process not yet running `binary` itself (a wrapper).
+    #[cfg(feature = "coverage")]
+    pub fn llvm_coverage(mut self, binary: impl Into<PathBuf>) -> Self {
+        self.llvm_binary = Some(binary.into());
+        self
+    }
 }
 
 /// Counts of what a [`Worker`] did.
@@ -369,6 +440,11 @@ pub struct WorkerStats {
     pub answered: u64,
     /// Calls that failed.
     pub failures: u64,
+    /// Requests during which the worker died, whether or not the call failed for it
+    /// (a fresh worker may have answered the request again).
+    pub crashes: u64,
+    /// Requests the worker did not answer in time.
+    pub timeouts: u64,
     /// Notes in [`Worker::warnings`]: workers found dead, talking out of turn or with
     /// stdout closed between requests; crashes and protocol errors not blamed on the
     /// input in flight, or that a fresh worker then failed differently on; and stops
@@ -392,7 +468,15 @@ pub struct Worker {
     spec: WorkerSpec,
     live: Option<Live>,
     next_id: u64,
-    stats: WorkerStats,
+    /// Shared with the [`observer`](Worker::observer).
+    stats: Arc<Mutex<WorkerStats>>,
+    /// The coverage the worker reports, shared with its
+    /// [`coverage_source`](Worker::coverage_source).
+    #[cfg(feature = "coverage-model")]
+    coverage: Arc<crate::coverage::wire::WireCoverage>,
+    /// The worker's own LLVM counters, when the spec asked for them.
+    #[cfg(feature = "coverage")]
+    llvm: Option<Arc<crate::coverage::llvm_child::LlvmChild>>,
     warnings: Vec<String>,
     leftovers: Vec<Leftover>,
     /// For a state directory given relative, the working directory at spawn: the
@@ -407,7 +491,7 @@ impl std::fmt::Debug for Worker {
         f.debug_struct("Worker")
             .field("program", &self.spec.program)
             .field("pid", &self.pid())
-            .field("stats", &self.stats)
+            .field("stats", &self.stats())
             .finish_non_exhaustive()
     }
 }
@@ -453,6 +537,29 @@ impl Worker {
             spec.state_dir.as_deref().filter(|d| d.is_relative()).map(|_| here.clone());
         spec.cwd = Some(spec.cwd.map_or_else(|| here.clone(), |dir| here.join(dir)));
         spec.state_dir = spec.state_dir.map(|dir| here.join(dir));
+        #[cfg(feature = "coverage")]
+        let llvm = match spec.llvm_binary.as_mut() {
+            Some(binary) => {
+                *binary = find_binary(binary, spec.cwd.as_deref().unwrap_or(&here), &spec.env);
+                let source = crate::coverage::llvm_child::LlvmChild::new(
+                    binary.clone(),
+                    spec.startup_timeout,
+                )
+                .map_err(|error| {
+                    WorkerFailure {
+                        kind: FailureKind::Spawn(io::Error::new(
+                            error.kind(),
+                            format!("the directory for the worker's profiles: {error}"),
+                        )),
+                        request: 0,
+                        served: 0,
+                        stderr: Tail::default(),
+                    }
+                })?;
+                Some(Arc::new(source))
+            },
+            None => None,
+        };
         if let Some(dir) = &spec.state_dir
             && let Err(why) = leftover::prepare(dir, state_base.as_deref())
         {
@@ -487,14 +594,82 @@ impl Worker {
             spec,
             live: None,
             next_id: 1,
-            stats: WorkerStats::default(),
+            stats: Arc::default(),
+            #[cfg(feature = "coverage-model")]
+            coverage: Arc::new(crate::coverage::wire::WireCoverage::new()),
+            #[cfg(feature = "coverage")]
+            llvm,
             warnings: Vec::new(),
             leftovers,
             state_base,
             unrecorded: false,
         };
+        #[cfg(feature = "coverage-model")]
+        worker.read_sources_below(&here);
         worker.live = Some(worker.start()?);
         Ok(worker)
+    }
+
+    /// The coverage this worker reports in the `ephyra` key of its replies, as a
+    /// source for [`Config::coverage_source`](crate::Config::coverage_source). Take it
+    /// before the property's closure moves the worker. The format is the generic wire
+    /// format of [`coverage::wire`](crate::coverage::wire); `ephyra worker-shim python`
+    /// writes out a Python worker that speaks it.
+    ///
+    /// With [`WorkerSpec::llvm_coverage`], the source reads the worker's own LLVM
+    /// counters instead, and the `ephyra` key of its replies is ignored.
+    #[cfg(feature = "coverage-model")]
+    pub fn coverage_source(&self) -> crate::config::SourceHandle {
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            return crate::config::SourceHandle::new(Arc::clone(llvm) as _);
+        }
+        crate::config::SourceHandle::new(Arc::clone(&self.coverage) as _)
+    }
+
+    /// The LLVM child source, for tests that look inside it.
+    #[cfg(all(test, feature = "coverage"))]
+    pub(crate) fn llvm_source(&self) -> Option<Arc<crate::coverage::llvm_child::LlvmChild>> {
+        self.llvm.clone()
+    }
+
+    /// An observer for [`Config::observer`](crate::Config::observer), so the report
+    /// says how many worker processes this one started, and how many requests crashed or
+    /// timed out, during each run. A process started before the run (by
+    /// [`Worker::spawn`], say) is not counted: `0 spawns` means the run kept the
+    /// process it found. Take it before the property's closure moves the worker.
+    pub fn observer(&self) -> crate::config::Observer {
+        let base = Mutex::new(*lock(&self.stats));
+        crate::config::Observer::new(Arc::new(StatsObserver {
+            stats: Arc::clone(&self.stats),
+            base,
+        }))
+    }
+
+    /// Install the coverage source's reader of file contents: files below
+    /// [`WorkerSpec::source_roots`] only.
+    #[cfg(feature = "coverage-model")]
+    fn read_sources_below(&self, here: &Path) {
+        if self.spec.source_roots.is_empty() {
+            return;
+        }
+        // Each root as given and with its links and `..` resolved, whichever way the
+        // worker names its files.
+        let roots: Vec<PathBuf> = self
+            .spec
+            .source_roots
+            .iter()
+            .map(|r| here.join(r))
+            .flat_map(|r| [r.canonicalize().ok(), Some(r)])
+            .flatten()
+            .collect();
+        let cwd = self.spec.cwd.clone().unwrap_or_else(|| here.to_path_buf());
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            let (roots, cwd) = (roots.clone(), cwd.clone());
+            llvm.set_reader(Box::new(move |file| read_source(&roots, &cwd, file)));
+        }
+        self.coverage.set_reader(Box::new(move |file| read_source(&roots, &cwd, file)));
     }
 
     /// Send `input` and return the reply's `output`. A failure tears the worker down; the
@@ -512,8 +687,10 @@ impl Worker {
             .unwrap_or_else(|e| panic!("worker input does not serialize to JSON: {e}"));
         let (request, served, output) = self.exchange(&input)?;
         serde_json::from_value(output).map_err(|e| {
-            self.stats.failures += 1;
-            self.stats.answered -= 1;
+            self.count(|stats| {
+                stats.failures += 1;
+                stats.answered -= 1;
+            });
             let mut live = self.live.take();
             let stderr = live.as_mut().map_or_else(Tail::default, |live| {
                 live.teardown();
@@ -568,7 +745,11 @@ impl Worker {
 
     /// What the worker did so far.
     pub fn stats(&self) -> WorkerStats {
-        self.stats
+        *lock(&self.stats)
+    }
+
+    fn count(&self, f: impl FnOnce(&mut WorkerStats)) {
+        f(&mut lock(&self.stats));
     }
 
     /// What workers did that was not blamed on an input: died, wrote to stdout or closed
@@ -590,6 +771,11 @@ impl Worker {
     fn exchange(&mut self, input: &Value) -> Result<(u64, u64, Value), WorkerFailure> {
         self.check_between_requests();
         self.retire_if_due();
+        // A source that reports each line once per worker process starts a run afresh.
+        #[cfg(feature = "coverage-model")]
+        if self.coverage.take_recycle() {
+            self.recycle();
+        }
         let result = match self.attempt(input) {
             // A worker that had answered before and then crashed or broke the protocol with
             // this request in flight may have been doing so already, from what followed its
@@ -597,6 +783,10 @@ impl Worker {
             // The request goes once more to a fresh worker, and only a failure there is
             // blamed on it. A bad reply that carries this request's id is this request's.
             Err((first, true)) if first.served > 0 => {
+                #[cfg(feature = "coverage")]
+                if let Some(llvm) = &self.llvm {
+                    llvm.retrying();
+                }
                 let retried = self.attempt(input).map_err(|(failure, _)| failure);
                 let at = format!(
                     "with request {} in flight, after answering {} request{}",
@@ -628,8 +818,10 @@ impl Worker {
             },
             result => result.map_err(|(failure, _)| failure),
         };
-        if result.is_err() {
-            self.stats.failures += 1;
+        if let Err(_failure) = &result {
+            self.count(|stats| stats.failures += 1);
+            #[cfg(feature = "coverage-model")]
+            self.coverage.failed(&format!("request {}: {}", _failure.request, _failure.what()));
         }
         result
     }
@@ -653,6 +845,10 @@ impl Worker {
         let mut line = Vec::new();
         write_request(&mut line, id, input, limit);
         let served = live.served;
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            llvm.sending();
+        }
         let failed = |live: &mut Live, kind: FailureKind| {
             live.teardown();
             WorkerFailure { kind, request: id, served, stderr: live.tail.tail() }
@@ -660,27 +856,42 @@ impl Worker {
         let output = match live.transact(&line, limit, self.spec.max_message) {
             Ok(reply) => {
                 match parse_reply(&reply, id) {
-                    Ok(output) => output,
+                    Ok((output, _ephyra)) => {
+                        #[cfg(feature = "coverage")]
+                        if let Some(llvm) = &self.llvm {
+                            llvm.replied();
+                        }
+                        #[cfg(feature = "coverage-model")]
+                        self.coverage.reply(_ephyra.as_ref());
+                        output
+                    },
                     Err((detail, ours)) => {
                         return Err((failed(&mut live, FailureKind::Protocol { detail }), !ours));
                     },
                 }
             },
             Err(kind) => {
+                self.count(|stats| {
+                    match kind {
+                        FailureKind::Crashed { .. } => stats.crashes += 1,
+                        FailureKind::TimedOut { .. } => stats.timeouts += 1,
+                        _ => {},
+                    }
+                });
                 let early =
                     matches!(kind, FailureKind::Crashed { .. } | FailureKind::Protocol { .. });
                 return Err((failed(&mut live, kind), early));
             },
         };
         live.served += 1;
-        self.stats.answered += 1;
+        self.count(|stats| stats.answered += 1);
         self.live = Some(live);
         Ok((id, served, output))
     }
 
     /// Note something a worker did that is not blamed on an input.
     fn warn(&mut self, note: String) {
-        self.stats.between_requests += 1;
+        self.count(|stats| stats.between_requests += 1);
         eprintln!("ephyra: warning [worker_between_requests]: {note}");
         self.warnings.push(note);
     }
@@ -779,10 +990,21 @@ impl Worker {
             command.current_dir(cwd);
         }
         sys::die_with_parent(&mut command);
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            llvm.starting();
+            command.env("LLVM_PROFILE_FILE", llvm.profile_pattern());
+        }
         let mut child = command.spawn().map_err(|e| {
             spawn_failure(io::Error::new(e.kind(), format!("{}: {e}", program.display())))
         })?;
-        self.stats.spawns += 1;
+        self.count(|stats| stats.spawns += 1);
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            llvm.started(child.id());
+        }
+        #[cfg(feature = "coverage-model")]
+        self.coverage.process_started();
         let pid = child.id();
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -831,7 +1053,38 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.stop();
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            llvm.stopped();
+        }
     }
+}
+
+/// The binary `WorkerSpec::llvm_coverage` names, found as the program is: a
+/// relative path with a directory part from the worker's working directory
+/// `cwd`, a bare name on the `PATH` the worker runs with (`/bin:/usr/bin`,
+/// what execvp searches, when its environment sets none), else in `cwd`.
+#[cfg(feature = "coverage")]
+fn find_binary(binary: &Path, cwd: &Path, env: &Env) -> PathBuf {
+    if binary.is_absolute() {
+        return binary.to_path_buf();
+    }
+    if binary.components().count() == 1 {
+        let path = env
+            .resolve(std::env::vars_os())
+            .into_iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value)
+            // What execvp searches without one (glibc's default path).
+            .unwrap_or_else(|| "/bin:/usr/bin".into());
+        let mut found = std::env::split_paths(&path).map(|dir| cwd.join(dir).join(binary));
+        if let Some(found) =
+            found.find(|candidate| candidate.is_file() && sys::executable(candidate))
+        {
+            return found;
+        }
+    }
+    cwd.join(binary)
 }
 
 /// The request line: the input in canonical JSON, behind the id, seed and deadline.
@@ -894,9 +1147,10 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(offset, |h, &b| (h ^ u64::from(b)).wrapping_mul(prime))
 }
 
-/// The output of the reply `line` to request `id`, or what is wrong with it and whether
-/// the line is that request's (it has its id), not something written before.
-fn parse_reply(line: &[u8], id: u64) -> Result<Value, (String, bool)> {
+/// The output of the reply `line` to request `id`, with its `ephyra` key if it has one,
+/// or what is wrong with it and whether the line is that request's (it has its id), not
+/// something written before.
+fn parse_reply(line: &[u8], id: u64) -> Result<(Value, Option<Value>), (String, bool)> {
     let bad = |why: &str, ours: bool| (format!("{why}: {}", failure::excerpt(line)), ours);
     let Ok(Value::Object(mut reply)) = serde_json::from_slice::<Value>(line) else {
         return Err(bad("its reply is not a JSON object", false));
@@ -906,7 +1160,61 @@ fn parse_reply(line: &[u8], id: u64) -> Result<Value, (String, bool)> {
         Some(got) => return Err(bad(&format!("its reply has id {got}, not {id}"), false)),
         None => return Err(bad("its reply has no numeric id", false)),
     }
-    reply.remove("output").ok_or_else(|| bad("its reply has no output", true))
+    let output = reply.remove("output").ok_or_else(|| bad("its reply has no output", true))?;
+    Ok((output, reply.remove("ephyra")))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A worker's [`observer`](Worker::observer): its counts since the run started.
+struct StatsObserver {
+    stats: Arc<Mutex<WorkerStats>>,
+    base: Mutex<WorkerStats>,
+}
+
+impl crate::config::RunObserver for StatsObserver {
+    fn start_run(&self) {
+        *lock(&self.base) = *lock(&self.stats);
+    }
+
+    fn worker(&self) -> Option<crate::report::WorkerSummary> {
+        let (now, base) = (*lock(&self.stats), *lock(&self.base));
+        Some(crate::report::WorkerSummary::new(
+            now.spawns - base.spawns,
+            now.crashes - base.crashes,
+            now.timeouts - base.timeouts,
+        ))
+    }
+}
+
+/// The largest file the coverage grid shows the contents of.
+#[cfg(feature = "coverage-model")]
+const MAX_SOURCE: u64 = 2_000_000;
+
+/// The contents of `file`, a file named by the worker's coverage, when it lies below
+/// one of `roots` and the rules of [`WorkerSpec::source_roots`] allow reading it. A
+/// relative name is the worker's, from its working directory `cwd`.
+#[cfg(feature = "coverage-model")]
+fn read_source(roots: &[PathBuf], cwd: &Path, file: &str) -> Option<String> {
+    use std::path::Component;
+    let path = cwd.join(file);
+    roots.iter().find_map(|root| {
+        let below = path.strip_prefix(root).ok()?;
+        let names: Vec<&OsStr> = below
+            .components()
+            .map(|c| {
+                match c {
+                    Component::Normal(name) if !name.as_encoded_bytes().starts_with(b".") => {
+                        Some(name)
+                    },
+                    _ => None,
+                }
+            })
+            .collect::<Option<_>>()?;
+        String::from_utf8(sys::read_beneath(root, &names, MAX_SOURCE)?).ok()
+    })
 }
 
 /// The last bytes of a stream.
@@ -1271,6 +1579,71 @@ mod tests {
 
     use super::*;
 
+    /// The LLVM binary is found as the program is: a bare name on the worker's
+    /// `PATH`, or on execvp's default path without one, as an executable only; a
+    /// relative path from the worker's directory.
+    #[cfg(feature = "coverage")]
+    #[test]
+    fn the_llvm_binary_is_found_as_the_program_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sh = find_binary(Path::new("sh"), tmp.path(), &Env::clear().remove(["PATH"]));
+        assert!(sh == Path::new("/bin/sh") || sh == Path::new("/usr/bin/sh"), "{sh:?}");
+        std::fs::write(tmp.path().join("tool"), "").unwrap();
+        let env = Env::clear().set("PATH", tmp.path().as_os_str());
+        assert_eq!(find_binary(Path::new("tool"), Path::new("/"), &env), Path::new("/tool"));
+        assert_eq!(
+            find_binary(Path::new("./bin/child"), tmp.path(), &env),
+            tmp.path().join("./bin/child")
+        );
+    }
+
+    #[cfg(feature = "coverage-model")]
+    #[test]
+    fn sources_are_read_below_the_roots_only() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        for dir in [root.join("pkg"), root.join(".git"), outside.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(root.join("pkg/a.py"), "a = 1\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join(".git/config"), "x").unwrap();
+        std::fs::write(outside.join("b.py"), "b = 1\n").unwrap();
+        std::fs::write(root.join("big.py"), vec![b'#'; MAX_SOURCE as usize + 1]).unwrap();
+        std::fs::write(root.join("bytes.py"), [0xff, 0xfe]).unwrap();
+        symlink(outside.join("b.py"), root.join("link.py")).unwrap();
+        symlink(&outside, root.join("linkdir")).unwrap();
+        let fifo = std::process::Command::new("mkfifo").arg(root.join("fifo.py")).status();
+        assert!(fifo.unwrap().success());
+        let roots = [root.clone()];
+        let read = |cwd: &Path, file: &str| read_source(&roots, cwd, file);
+        assert_eq!(read(&root, "pkg/a.py").as_deref(), Some("a = 1\n"));
+        assert_eq!(read(&root.join("pkg"), "a.py").as_deref(), Some("a = 1\n"), "relative to cwd");
+        // `.` names the directory it is in; paths drop it.
+        assert_eq!(read(&root, "./pkg/./a.py").as_deref(), Some("a = 1\n"));
+        let absolute = root.join("pkg/a.py");
+        assert_eq!(read(&outside, absolute.to_str().unwrap()).as_deref(), Some("a = 1\n"));
+        let refused = [
+            (".env", "a dot file"),
+            (".git/config", "below a dot directory"),
+            ("pkg/../pkg/a.py", "a parent component"),
+            ("../outside/b.py", "outside the root"),
+            ("link.py", "a symlinked file"),
+            ("linkdir/b.py", "below a symlinked directory"),
+            ("fifo.py", "a FIFO (opening it would block)"),
+            ("big.py", "larger than the cap"),
+            ("bytes.py", "not UTF-8"),
+            ("pkg", "a directory"),
+            ("missing.py", "missing"),
+            ("", "empty"),
+        ];
+        for (file, why) in refused {
+            assert_eq!(read(&root, file), None, "{file}: {why}");
+        }
+        assert_eq!(read(&outside, "b.py"), None, "a cwd outside the roots");
+    }
+
     #[test]
     fn env_resolution_is_explicit() {
         let parent = || {
@@ -1319,7 +1692,11 @@ mod tests {
 
     #[test]
     fn replies_must_echo_the_id_and_carry_an_output() {
-        assert_eq!(parse_reply(br#"{"id":3,"output":[1]}"#, 3), Ok(serde_json::json!([1])));
+        assert_eq!(parse_reply(br#"{"id":3,"output":[1]}"#, 3), Ok((serde_json::json!([1]), None)));
+        assert_eq!(
+            parse_reply(br#"{"id":3,"output":1,"ephyra":{"cov":{}}}"#, 3),
+            Ok((serde_json::json!(1), Some(serde_json::json!({"cov": {}}))))
+        );
         let wrong = |line: &[u8], want: &str, ours: bool| {
             let (detail, got_ours) = parse_reply(line, 3).unwrap_err();
             assert!(detail.contains(want), "{detail}");

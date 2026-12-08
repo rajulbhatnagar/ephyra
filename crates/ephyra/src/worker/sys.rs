@@ -2,8 +2,8 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-Present Datadog, Inc.
 
 //! The worker's system calls, and the only unsafe code of the module: `waitid` without
-//! reaping, the process-group kill, `poll`, `fcntl`, the `SIGPIPE` disposition and the
-//! `pre_exec` hook that sets the parent-death signal.
+//! reaping, the process-group kill, `poll`, `fcntl`, the `SIGPIPE` disposition, the
+//! `pre_exec` hook that sets the parent-death signal and `access`.
 //!
 //! Every function here is called by the thread that owns the worker's `Child`. That
 //! thread is also the only one that reaps it, so "the child is unreaped" is a fact of
@@ -23,6 +23,17 @@ use std::{
 };
 
 use super::Exit;
+
+/// Whether this process may execute `path`: `access(X_OK)`, as execvp checks.
+#[cfg(feature = "coverage")]
+pub(super) fn executable(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
 
 /// How `pid` exited, if it did, **without reaping it**: `waitid(WEXITED | WNOHANG |
 /// WNOWAIT)`. The child stays a zombie, so its pid, which is also its process-group id,
@@ -184,3 +195,62 @@ pub(super) const ABRT: i32 = libc::SIGABRT;
 pub(super) const BUS: i32 = libc::SIGBUS;
 pub(super) const FPE: i32 = libc::SIGFPE;
 pub(super) const ILL: i32 = libc::SIGILL;
+
+/// Read the regular file at `names` (path components, each a plain name) below the
+/// directory `root`, without following a symbolic link at any of them: each directory
+/// is opened relative to the one before with `O_NOFOLLOW | O_DIRECTORY`, and the file
+/// with `O_NOFOLLOW | O_NONBLOCK` (so a FIFO cannot hang the open), then checked to be
+/// a regular file. At most `max` bytes are read; `None` for a longer file, or one that
+/// cannot be opened so.
+#[cfg(feature = "coverage-model")]
+pub(super) fn read_beneath(
+    root: &std::path::Path,
+    names: &[&std::ffi::OsStr],
+    max: u64,
+) -> Option<Vec<u8>> {
+    use std::{
+        ffi::CString,
+        io::Read,
+        os::{
+            fd::{
+                FromRawFd,
+                OwnedFd,
+            },
+            unix::ffi::OsStrExt,
+        },
+    };
+    let (last, dirs) = names.split_last()?;
+    let cstring = |bytes: &[u8]| CString::new(bytes).ok();
+    let root = cstring(root.as_os_str().as_bytes())?;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    // SAFETY: a NUL-terminated path; the descriptor is owned at once.
+    let fd = unsafe { libc::open(root.as_ptr(), dir_flags) };
+    if fd < 0 {
+        return None;
+    }
+    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    for name in dirs {
+        let name = cstring(name.as_bytes())?;
+        // SAFETY: `dir` is an open directory and `name` NUL-terminated.
+        let fd =
+            unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), dir_flags | libc::O_NOFOLLOW) };
+        if fd < 0 {
+            return None;
+        }
+        dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+    let name = cstring(last.as_bytes())?;
+    let file_flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: as above.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), file_flags) };
+    if fd < 0 {
+        return None;
+    }
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
+}
