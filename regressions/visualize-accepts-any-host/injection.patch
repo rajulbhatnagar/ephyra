@@ -15,7 +15,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
  
  use std::{
      collections::{
-@@ -227,8 +222,6 @@
+@@ -233,8 +228,6 @@
  
  struct State {
      options: Options,
@@ -24,7 +24,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
      stop: Arc<AtomicBool>,
      run: Mutex<Option<RunLog>>,
      /// Workspace members and their features, from `cargo metadata`, read
-@@ -375,7 +368,6 @@
+@@ -381,7 +374,6 @@
      let stop = Arc::new(AtomicBool::new(false));
      let state = Arc::new(State {
          options,
@@ -32,7 +32,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
          stop: stop.clone(),
          run: Mutex::new(None),
          members: Mutex::new(None),
-@@ -404,10 +396,7 @@
+@@ -410,10 +402,7 @@
  struct Request {
      method: String,
      path: String,
@@ -44,7 +44,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
      body: Vec<u8>,
  }
  
-@@ -421,8 +410,7 @@
+@@ -427,8 +416,7 @@
      let target = parts.next().unwrap_or("/");
      let path = target.split('?').next().unwrap_or("/").to_string();
      let mut content_length = 0usize;
@@ -54,7 +54,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
      loop {
          line.clear();
          if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
-@@ -431,10 +419,8 @@
+@@ -437,10 +425,8 @@
          let lower = line.to_ascii_lowercase();
          if let Some(value) = lower.strip_prefix("content-length:") {
              content_length = value.trim().parse().unwrap_or(0);
@@ -66,7 +66,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
          }
      }
      if content_length > 1 << 20 {
-@@ -442,7 +428,7 @@
+@@ -448,7 +434,7 @@
      }
      let mut body = vec![0; content_length];
      reader.read_exact(&mut body)?;
@@ -75,7 +75,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
  }
  
  fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
-@@ -469,37 +455,14 @@
+@@ -475,37 +461,14 @@
      respond(stream, status, "application/json", value.to_string().as_bytes())
  }
  
@@ -119,7 +119,7 @@ diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
      }
  }
  
-@@ -509,10 +472,7 @@
+@@ -515,10 +478,7 @@
      let Some(request) = read_request(&mut reader)? else {
          return Ok(());
      };
