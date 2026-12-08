@@ -246,7 +246,7 @@ fn what_an_input_leaves_running_is_not_the_next_inputs_timeout() {
     assert_eq!(worker.call::<_, u32>(&2).unwrap_or_else(|f| f.fail()), 2);
     assert_eq!(worker.stats().spawns, 2, "{:?}", worker.warnings());
     assert!(
-        worker.warnings().iter().any(|w| w.contains("fresh worker")),
+        worker.warnings().iter().any(|w| w.contains("answered by a fresh worker")),
         "{:?}",
         worker.warnings()
     );

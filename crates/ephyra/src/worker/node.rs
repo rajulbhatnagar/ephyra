@@ -220,9 +220,9 @@ fn call<T: serde::de::DeserializeOwned>(
 }
 
 /// Before a request to a Node worker: when the process is fresh, start coverage (with
-/// the `coverage-model` feature) and load the module; then take the coverage that
-/// ran since the last request's, which is no request's. All of it within `limit`. A
-/// no-op for other workers.
+/// the `coverage-model` feature), load the module and take the table of what it
+/// defined; before a later one, check the worker is free. All of it within `limit`.
+/// A no-op for other workers.
 pub(super) fn prepare(
     live: &mut Live,
     spec: &WorkerSpec,
@@ -232,7 +232,8 @@ pub(super) fn prepare(
         return Ok(());
     }
     let deadline = super::later(limit);
-    if !live.node.loaded {
+    let fresh = !live.node.loaded;
+    if fresh {
         live.node.loaded = true;
         #[cfg(feature = "coverage-model")]
         {
@@ -259,8 +260,17 @@ pub(super) fn prepare(
     }
     #[cfg(feature = "coverage-model")]
     if live.node.coverage.is_some() {
-        let taken = cover::take(live, deadline, false).map(|_| ());
-        give_up_on(live, taken, limit)?;
+        // Once loaded, the functions the module defined go in the table; before a
+        // later request, a round trip shows the worker is free (work an earlier input
+        // left running would hold it up here, which is no failure of this request).
+        // What ran since the last request the relay drops itself, in the turn it
+        // calls the function.
+        let step = if fresh {
+            cover::take(live, deadline, false).map(|_| ())
+        } else {
+            call::<Value>(live, "Profiler.enable", serde_json::json!({}), deadline).map(|_| ())
+        };
+        give_up_on(live, step, limit)?;
     }
     Ok(())
 }
@@ -801,6 +811,56 @@ exports.classify = function (x) {
             assert!(source.health().is_empty(), "{:?}", source.health());
             assert_eq!(worker.stats().spawns, 1);
             assert!(worker.warnings().is_empty(), "{:?}", worker.warnings());
+        }
+
+        const INTERVAL: &str = "\
+let n = 0;
+function leak() {
+  n += 1;
+}
+module.exports = (input) => {
+  if (input === 'start') {
+    setInterval(leak, 1);
+  }
+  return 1;
+};
+";
+
+        /// An interval a request starts fires at any moment between requests, as
+        /// close to their start and end as it likes: its lines (3) are no request's.
+        #[test]
+        fn an_interval_between_requests_is_no_requests() {
+            use crate::coverage::{
+                CaseCoverage,
+                CoverageSource,
+            };
+            if !node_ready() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("tick.js"), INTERVAL).unwrap();
+            let spec = crate::worker::WorkerSpec::node("tick.js").cwd(dir.path()).state_dir(None);
+            let mut worker = crate::worker::Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+            let source = std::sync::Arc::clone(&worker.coverage);
+            let mut run = |input: &str| {
+                source.begin_case();
+                let got: u32 = worker.call(&input).unwrap_or_else(|f| f.fail());
+                assert_eq!(got, 1);
+                match source.end_case() {
+                    CaseCoverage::Hits(delta) => {
+                        lines_hit(&source.model(), &delta)
+                            .into_iter()
+                            .map(|(_, l)| l)
+                            .collect::<Vec<_>>()
+                    },
+                    CaseCoverage::Missing(why) => panic!("missing coverage for {input:?}: {why}"),
+                }
+            };
+            assert_eq!(run("start"), [6, 7, 9]);
+            for i in 0..30u64 {
+                std::thread::sleep(std::time::Duration::from_micros(300 * (i % 7)));
+                assert_eq!(run("plain"), [6, 9], "call {i}");
+            }
         }
 
         const CLASSES: &str = "\

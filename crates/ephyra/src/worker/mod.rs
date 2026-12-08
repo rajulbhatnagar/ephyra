@@ -326,9 +326,12 @@ impl WorkerSpec {
     /// them, named by their file's path below the worker's working directory
     /// (`lib::parse::classify`); a closure's lines count as the function's around it,
     /// and what runs outside a request (a module's body at load, a timer firing
-    /// between requests) is no input's; work an input leaves running that holds up the
-    /// next request's start costs that worker, not the next input. Coverage costs
-    /// about a millisecond a request.
+    /// between requests) is no input's: the relay takes coverage in the same turn as it
+    /// calls the function and as it returns. What runs while an `async` function
+    /// awaits counts as its input's. Work an input leaves running that holds up the
+    /// next request's coverage costs that worker, not the next input (once it holds up
+    /// the request itself, it is that request's). Coverage costs about a millisecond a
+    /// request.
     ///
     /// Options for `node` itself go in `NODE_OPTIONS` ([`Env::set`]); the default
     /// [`Env::clear`] passes none from this process. The worker refuses to start when
@@ -900,7 +903,8 @@ impl Worker {
         // What made the worker unusable after it replied: it is replaced, not blamed.
         let mut broken = None;
         let prepared = node::prepare(&mut live, &self.spec, limit);
-        // A failure before the request was written is never the request's own.
+        // A failure before the request was written (a Node worker's coverage, taken first)
+        // is not the request's own: a worker that had answered before is retried fresh.
         let unsent = prepared.is_err();
         let transacted = prepared
             .and_then(|()| live.transact(&line, limit, self.spec.max_message))
