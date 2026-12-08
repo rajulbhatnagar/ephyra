@@ -460,10 +460,7 @@ impl LlvmChild {
             file.read_exact_at(&mut bytes, header.counter_offset(range.start)).map_err(|e| {
                 format!("the profile of worker process {} could not be read: {e}", p.pid)
             })?;
-            Ok(bytes
-                .chunks_exact(8)
-                .map(|c| u64::from_le_bytes(c.try_into().expect("8")))
-                .collect())
+            Ok(bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect())
         };
         let mut now = read()?;
         if settle {
@@ -952,10 +949,11 @@ mod tests {
         config.coverage.filter = "child::classify".to_string();
         config.coverage.targets = vec![crate::config::CoverageTarget::new("classify.rs", 20..=20)];
         let chars = crate::gens::pick_from("1@.comhtpa".chars().collect());
-        let report = crate::check(&config, crate::gens::string_len(chars, 0..=8), move |s: String| {
-            let out: String = worker.call(&s).unwrap_or_else(|f| f.fail());
-            assert_ne!(out, "email", "{s:?}");
-        });
+        let report =
+            crate::check(&config, crate::gens::string_len(chars, 0..=8), move |s: String| {
+                let out: String = worker.call(&s).unwrap_or_else(|f| f.fail());
+                assert_ne!(out, "email", "{s:?}");
+            });
         let text = report.to_string();
         assert_eq!(report.status, crate::Status::Failed, "{text}");
         let coverage = report.coverage.as_ref().expect("coverage");

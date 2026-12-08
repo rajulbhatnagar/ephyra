@@ -113,7 +113,9 @@
 //! a worker process that reports the lines each request ran ([`wire`]). Set
 //! one with `Config::coverage_source`; the report then names it on its
 //! `coverage source:` line (in-process coverage reads `in-process`), and an
-//! uninstrumented binary can use one with `coverage-model` alone.
+//! uninstrumented binary can use one with `coverage-model` alone. A worker
+//! built with LLVM coverage is read from its own counters, in continuous mode,
+//! with `WorkerSpec::llvm_coverage` (features `worker` and `coverage`).
 //!
 //! # Features
 //!

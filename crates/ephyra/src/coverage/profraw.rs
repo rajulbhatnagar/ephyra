@@ -402,18 +402,18 @@ mod tests {
                 },
                 Err(_) => {},
             }
-            if let Some(made) = &case.intact {
-                if VERSIONS.iter().any(|l| l.version == case.version) {
-                    let (_, records) = read.as_ref().expect("an intact profile is read");
-                    let expected: Vec<Record> = made
-                        .iter()
-                        .filter(|r| r.3 > 0)
-                        .map(|&(name_ref, func_hash, first, num)| {
-                            Record { name_ref, func_hash, counters: first..first + num as usize }
-                        })
-                        .collect();
-                    assert_eq!(records, &expected);
-                }
+            if let Some(made) = &case.intact
+                && VERSIONS.iter().any(|l| l.version == case.version)
+            {
+                let (_, records) = read.as_ref().expect("an intact profile is read");
+                let expected: Vec<Record> = made
+                    .iter()
+                    .filter(|r| r.3 > 0)
+                    .map(|&(name_ref, func_hash, first, num)| {
+                        Record { name_ref, func_hash, counters: first..first + num as usize }
+                    })
+                    .collect();
+                assert_eq!(records, &expected);
             }
         });
         report.assert_passed();
