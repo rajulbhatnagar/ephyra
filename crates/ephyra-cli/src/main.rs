@@ -35,7 +35,7 @@ fn usage(code: i32) -> ! {
            ephyra check [NAME...] [--list] [--tests N] [--dir DIR] [--no-instrument] [--rustflags FLAGS] [--target-dir DIR] [--cargo PATH] [-- CARGO ARGS...]\n\
            ephyra guide\n\
            ephyra visualize [--dir DIR] [--port PORT] [--cargo-args ARGS] [--no-instrument] [--rustflags FLAGS] [--target-dir DIR] [--cargo PATH]\n\
-           ephyra worker-shim python [--out DIR] [--force]\n\n\
+           ephyra worker-shim python|java [--out DIR] [--force]\n\n\
          `test` runs cargo test with Ephyra reports, traces, coverage pages, targets and\n\
          regressions routed into DIR (default .ephyra). Instrumentation is on by default.\n\n\
          `check` reads the workspace's #[ephyra::test] and #[ephyra::generator]\n\
@@ -46,7 +46,9 @@ fn usage(code: i32) -> ! {
          `visualize` serves those artifacts on 127.0.0.1:PORT (default 7878) and can\n\
          discover or rerun tests.\n\n\
          `worker-shim python` writes ephyra_worker.py into DIR (default .): a Python\n\
-         worker for ephyra::worker that reports each request's line coverage.\n\n\
+         worker for ephyra::worker that reports each request's line coverage.\n\
+         `worker-shim java` writes EphyraWorker.java and MapGen.java, the same for a JVM\n\
+         under the JaCoCo agent (ephyra::worker::Java).\n\n\
          --list              print what `check` found, without building\n\
          --tests N           inputs per check (default 10000)\n\
          --cargo-args ARGS   extra arguments for every cargo run from the visualization\n\
@@ -155,7 +157,7 @@ fn check(args: &[String]) {
 
 fn worker_shim(args: &[String]) {
     let Some(language) = args.first() else {
-        eprintln!("worker-shim needs a language (python)");
+        eprintln!("worker-shim needs a language (python, java)");
         usage(2);
     };
     let (mut dir, mut force) = (PathBuf::from("."), false);
@@ -175,8 +177,12 @@ fn worker_shim(args: &[String]) {
         }
         i += 1;
     }
-    match ephyra_cli::write_worker_shim(language, &dir, force) {
-        Ok(path) => println!("ephyra worker-shim: wrote {}", path.display()),
+    match ephyra_cli::write_worker_shims(language, &dir, force) {
+        Ok(paths) => {
+            for path in paths {
+                println!("ephyra worker-shim: wrote {}", path.display());
+            }
+        },
         Err(e) => {
             eprintln!("ephyra worker-shim: {e}");
             std::process::exit(1);

@@ -389,6 +389,20 @@ continuous mode and reads its own counters per input (`coverage source: llvm chi
 llvm-args=-runtime-counter-relocation` (rustc) or `-fprofile-instr-generate
 -fcoverage-mapping -mllvm -runtime-counter-relocation` (clang). Raw profile versions 10
 and 11 (LLVM 19 to 23) are read; another is refused with a `coverage_source` warning.
+A JVM under the JaCoCo agent (jars supplied by the user): `ephyra worker-shim java` writes
+`EphyraWorker.java` and `MapGen.java`; compile them onto the classpath (`MapGen` with JaCoCo
+core and ASM), and spawn
+
+```rust,ignore
+let java = Java::new("com.example.Harness", "jacoco/jacocoagent.jar", "com.example.*")
+    .classpath(["target/classes", "glue"]).tools([/* org.jacoco.core and asm jars */]).sources(["src/main/java"]);
+let mut worker = Worker::spawn(WorkerSpec::java(java))?; // Harness: public static String handle(String json)
+```
+
+`MapGen` builds the probe -> line table once at spawn; each reply carries the agent's
+execution data, which ephyra parses (`coverage source: jacoco (probes), no counts`). The
+agent runs with `output=none`: no port is opened, and `JAVA_TOOL_OPTIONS`,
+`JDK_JAVA_OPTIONS` and `_JAVA_OPTIONS` reach the JVM only when `Env::set` sets them.
 
 ## The `ephyra` command
 
@@ -401,6 +415,7 @@ and 11 (LLVM 19 to 23) are read; another is refused with a `coverage_source` war
 | `ephyra test` | Runs the suite with artifacts in `.ephyra/` |
 | `ephyra visualize` | A local page for exploring and rerunning runs |
 | `ephyra worker-shim python [--out DIR] [--force]` | Writes `ephyra_worker.py`, the Python worker with line coverage |
+| `ephyra worker-shim java [--out DIR] [--force]` | Writes `EphyraWorker.java` and `MapGen.java`, the JVM worker under JaCoCo |
 
 The CLI instruments builds by default; pass `--no-instrument`, or set
 `LLVM_PROFILE_FILE`, if that gets in the way.

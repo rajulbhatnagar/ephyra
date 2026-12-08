@@ -294,7 +294,8 @@ pub(crate) fn base64(text: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let quads = text.len() / 4;
     for (q, quad) in text.chunks_exact(4).enumerate() {
-        let pad = if q + 1 == quads { quad.iter().rev().take_while(|&&c| c == b'=').count() } else { 0 };
+        let pad =
+            if q + 1 == quads { quad.iter().rev().take_while(|&&c| c == b'=').count() } else { 0 };
         if pad > 2 {
             return Err("its base64 has more than two `=`".to_string());
         }
@@ -360,11 +361,8 @@ impl ProbeTable {
         output: &Value,
         file: impl Fn(&str) -> String,
     ) -> Result<ProbeTable, String> {
-        let version = output
-            .get("jacoco")
-            .and_then(Value::as_str)
-            .ok_or("no `jacoco` version")?
-            .to_string();
+        let version =
+            output.get("jacoco").and_then(Value::as_str).ok_or("no `jacoco` version")?.to_string();
         let list = output.get("classes").and_then(Value::as_array).ok_or("no `classes` array")?;
         let limits = WireLimits::default();
         let mut table = ProbeTable {
@@ -394,10 +392,7 @@ impl ProbeTable {
                 field(class, "methods")?.as_array().ok_or("a class's methods are not an array")?;
             let map = field(class, "map")?.as_array().ok_or("a class's map is not an array")?;
             if map.len() != probes {
-                return Err(format!(
-                    "class {name}: {} probes mapped, {probes} counted",
-                    map.len()
-                ));
+                return Err(format!("class {name}: {} probes mapped, {probes} counted", map.len()));
             }
             if let Some(known) = table.classes.get(&id) {
                 // The same class file twice on the classpath: the same table.
@@ -423,7 +418,8 @@ impl ProbeTable {
             });
             // Each method's lines, with the worker's counter of each, when it is in the
             // table.
-            let mut method_lines: Vec<Option<HashMap<u32, u32>>> = Vec::with_capacity(methods.len());
+            let mut method_lines: Vec<Option<HashMap<u32, u32>>> =
+                Vec::with_capacity(methods.len());
             let overloaded = |m: &str| {
                 methods.iter().filter(|o| o.get(0).and_then(Value::as_str) == Some(m)).count() > 1
             };
@@ -432,7 +428,9 @@ impl ProbeTable {
                     .as_array()
                     .filter(|m| m.len() == 3)
                     .and_then(|m| Some((m[0].as_str()?, m[1].as_str()?, m[2].as_array()?)))
-                    .ok_or_else(|| format!("class {name}: a method that is not [name, desc, lines]"))?;
+                    .ok_or_else(|| {
+                        format!("class {name}: a method that is not [name, desc, lines]")
+                    })?;
                 let lines: Vec<u32> = lines
                     .iter()
                     .map(|l| l.as_u64().and_then(|l| u32::try_from(l).ok()).filter(|&l| l > 0))
@@ -444,14 +442,23 @@ impl ProbeTable {
                 let function = format!(
                     "{}::{m_name}{}",
                     name.replace('/', "::"),
-                    if overloaded(m_name) { desc.split(')').next().unwrap_or("").to_string() + ")" } else { String::new() }
+                    if overloaded(m_name) {
+                        desc.split(')').next().unwrap_or("").to_string() + ")"
+                    } else {
+                        String::new()
+                    }
                 );
-                let (Some(source), Some(&first), Some(&last)) = (&source, distinct.first(), distinct.last()) else {
+                let (Some(source), Some(&first), Some(&last)) =
+                    (&source, distinct.first(), distinct.last())
+                else {
                     no_lines += 1;
                     method_lines.push(None);
                     continue;
                 };
-                if distinct.len() != lines.len() || last - first >= MAX_SPAN || function.len() > MAX_NAME {
+                if distinct.len() != lines.len()
+                    || last - first >= MAX_SPAN
+                    || function.len() > MAX_NAME
+                {
                     too_long.push(function);
                     method_lines.push(None);
                     continue;
@@ -479,29 +486,29 @@ impl ProbeTable {
             let (mut offsets, mut counters) = (Vec::with_capacity(probes + 1), Vec::new());
             offsets.push(0u32);
             for (p, pairs) in map.iter().enumerate() {
-                let pairs = pairs
-                    .as_array()
-                    .filter(|a| a.len() % 2 == 0)
-                    .ok_or_else(|| format!("class {name}: probe {p}'s map is not [method, line, ...]"))?;
+                let pairs = pairs.as_array().filter(|a| a.len() % 2 == 0).ok_or_else(|| {
+                    format!("class {name}: probe {p}'s map is not [method, line, ...]")
+                })?;
                 let mut set = BTreeSet::new();
                 for pair in pairs.chunks_exact(2) {
                     let (m, line) = (pair[0].as_u64(), pair[1].as_u64());
-                    let method = m
-                        .and_then(|m| method_lines.get(usize::try_from(m).ok()?))
-                        .ok_or_else(|| format!("class {name}: probe {p} names a method it lacks"))?;
+                    let method =
+                        m.and_then(|m| method_lines.get(usize::try_from(m).ok()?)).ok_or_else(
+                            || format!("class {name}: probe {p} names a method it lacks"),
+                        )?;
                     let Some(method) = method else {
                         continue;
                     };
-                    let counter = line
-                        .and_then(|l| method.get(&u32::try_from(l).ok()?))
-                        .ok_or_else(|| {
-                            format!("class {name}: probe {p} names a line its method lacks")
-                        })?;
+                    let counter =
+                        line.and_then(|l| method.get(&u32::try_from(l).ok()?)).ok_or_else(
+                            || format!("class {name}: probe {p} names a line its method lacks"),
+                        )?;
                     set.insert(*counter);
                 }
                 counters.extend(set);
                 offsets.push(
-                    u32::try_from(counters.len()).map_err(|_| format!("class {name}: too large"))?,
+                    u32::try_from(counters.len())
+                        .map_err(|_| format!("class {name}: too large"))?,
                 );
             }
             table.by_name.insert(name.to_string(), id);
@@ -570,8 +577,13 @@ impl ProbeTable {
         out
     }
 
-    fn hits(&self, ephyra: Option<&Value>, unknown: &mut Vec<String>) -> Result<BTreeSet<u32>, String> {
-        let ephyra = ephyra.ok_or("the reply has no `ephyra` key with the agent's execution data")?;
+    fn hits(
+        &self,
+        ephyra: Option<&Value>,
+        unknown: &mut Vec<String>,
+    ) -> Result<BTreeSet<u32>, String> {
+        let ephyra =
+            ephyra.ok_or("the reply has no `ephyra` key with the agent's execution data")?;
         let version = ephyra.get("v").and_then(Value::as_str).unwrap_or("unknown");
         if version != self.version {
             return Err(format!(
@@ -635,12 +647,14 @@ impl ProbeTable {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{
-        Config,
-        gens::{
-            self,
-            Gen,
+    use {
+        super::*,
+        crate::{
+            Config,
+            gens::{
+                self,
+                Gen,
+            },
         },
     };
 
@@ -666,23 +680,29 @@ mod tests {
             (gens::vec(class_gen()).len(0..=5), gens::int(0usize..=2)),
             |(spec, sessions)| {
                 let written = classes(&spec);
-                let ids: Vec<&str> = ["ip-1", "s\u{e9}ssion\u{0}"].into_iter().take(sessions).collect();
+                let ids: Vec<&str> =
+                    ["ip-1", "s\u{e9}ssion\u{0}"].into_iter().take(sessions).collect();
                 let bytes = write_exec(&ids, &written);
                 let read = parse_exec(&bytes).expect("a written stream parses");
                 assert_eq!(read, written);
                 for ((_, _, probes), got) in spec.iter().zip(&read) {
-                    let set: Vec<u32> = (0..probes.len() as u32).filter(|&i| probes[i as usize]).collect();
+                    let set: Vec<u32> =
+                        (0..probes.len() as u32).filter(|&i| probes[i as usize]).collect();
                     assert_eq!(got.hit().collect::<Vec<_>>(), set);
                 }
                 // Where blocks end, and how many classes come before each such point.
                 let mut ends: Vec<(usize, usize)> =
                     (0..=ids.len()).map(|s| (write_exec(&ids[..s], &[]).len(), 0)).collect();
-                ends.extend((1..=written.len()).map(|c| (write_exec(&ids, &written[..c]).len(), c)));
+                ends.extend(
+                    (1..=written.len()).map(|c| (write_exec(&ids, &written[..c]).len(), c)),
+                );
                 for cut in 0..bytes.len() {
                     match (parse_exec(&bytes[..cut]), ends.iter().find(|e| e.0 == cut)) {
                         (Ok(got), Some(&(_, n))) => assert_eq!(got, written[..n]),
                         (Err(_), None) => {},
-                        (got, end) => panic!("prefix {cut} of {}: {got:?}, a block end: {end:?}", bytes.len()),
+                        (got, end) => {
+                            panic!("prefix {cut} of {}: {got:?}, a block end: {end:?}", bytes.len())
+                        },
                     }
                 }
             },
@@ -811,7 +831,13 @@ mod tests {
                 | u32::from(*chunk.get(1).unwrap_or(&0)) << 8
                 | u32::from(*chunk.get(2).unwrap_or(&0));
             for i in 0..4 {
-                out.push(if i <= chunk.len() { A[(w >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+                out.push(
+                    if i <= chunk.len() {
+                        A[(w >> (18 - 6 * i) & 63) as usize] as char
+                    } else {
+                        '='
+                    },
+                );
             }
         }
         out
@@ -831,7 +857,10 @@ mod tests {
         let table = ProbeTable::from_mapgen(&spike_table(), |rel| format!("src/{rel}")).unwrap();
         let t = &table.announce()["cov"]["t"];
         assert_eq!(t[3], json!([1, "Target::classify", [4, 5, 6, 7, 8, 10, 11, 12, 13, 15]]));
-        assert_eq!(table.announce()["cov"]["files"], json!(["src/Harness.java", "src/Target.java"]));
+        assert_eq!(
+            table.announce()["cov"]["files"],
+            json!(["src/Harness.java", "src/Target.java"])
+        );
         // `classify("12")`: probes 3 and 4, lines 4 and 5 (counters 3 and 4).
         let mut probes = vec![false; 21];
         probes[3] = true;

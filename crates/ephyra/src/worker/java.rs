@@ -15,14 +15,16 @@ use std::{
 
 use serde_json::Value;
 
-use super::{
-    FailureKind,
-    Tail,
-    Worker,
-    WorkerFailure,
-    WorkerSpec,
+use {
+    super::{
+        FailureKind,
+        Tail,
+        Worker,
+        WorkerFailure,
+        WorkerSpec,
+    },
+    crate::coverage::jacoco::ProbeTable,
 };
-use crate::coverage::jacoco::ProbeTable;
 
 /// The glue's own classes, which are never covered.
 const GLUE: &str = "EphyraWorker:EphyraWorker$*:MapGen:MapGen$*";
@@ -33,8 +35,19 @@ const MAX_TABLE: usize = 64 << 20;
 /// The environment variables a JVM reads options from, which never reach a Java worker
 /// unless [`Env::set`](super::Env::set) sets them: they could load another agent (a
 /// debugger's, which listens on a port) or change the coverage agent's options.
-pub(super) const JVM_OPTION_VARIABLES: [&str; 3] =
-    ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"];
+const JVM_OPTION_VARIABLES: [&str; 3] = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"];
+
+/// A JVM's environment: `env` without the JVM option variables, except those `spec`
+/// sets explicitly.
+pub(super) fn jvm_env(
+    mut env: Vec<(OsString, OsString)>,
+    spec: &super::Env,
+) -> Vec<(OsString, OsString)> {
+    env.retain(|(key, _)| {
+        !JVM_OPTION_VARIABLES.iter().any(|v| key == v) || spec.set.iter().any(|(set, _)| set == key)
+    });
+    env
+}
 
 /// How to run a JVM worker with JaCoCo coverage, for [`WorkerSpec::java`].
 ///
@@ -214,7 +227,10 @@ impl WorkerSpec {
     pub fn java(java: Java) -> WorkerSpec {
         let mut agent = OsString::from("-javaagent:");
         agent.push(java.agent.as_os_str());
-        agent.push(format!("=includes={},excludes={GLUE},output=none,sessionid=ephyra", java.includes));
+        agent.push(format!(
+            "=includes={},excludes={GLUE},output=none,sessionid=ephyra",
+            java.includes
+        ));
         let classpath = Java::joined(&java.classpath.iter().collect::<Vec<_>>());
         let mut spec = WorkerSpec::new(&java.program)
             .args(java.jvm_args.iter().cloned())
@@ -273,14 +289,71 @@ pub(super) fn prepare(
     let sources: Vec<(PathBuf, PathBuf)> =
         java.sources.iter().map(|dir| (dir.clone(), cwd.join(dir))).collect();
     let name = |rel: &str| {
-        sources
-            .iter()
-            .find(|(_, at)| at.join(rel).is_file())
-            .map_or_else(|| rel.to_string(), |(dir, _)| dir.join(rel).to_string_lossy().into_owned())
+        sources.iter().find(|(_, at)| at.join(rel).is_file()).map_or_else(
+            || rel.to_string(),
+            |(dir, _)| dir.join(rel).to_string_lossy().into_owned(),
+        )
     };
     let table = ProbeTable::from_mapgen(&table, name).map_err(|why| {
         fail(format!("MapGen's probe -> line table is refused: {why}"), Tail::default())
     })?;
     spec.source_roots.extend(sources.into_iter().map(|(_, at)| at));
     Ok(Arc::new(table))
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::worker::Env,
+    };
+
+    #[test]
+    fn jvm_option_variables_reach_a_jvm_only_when_set() {
+        let parent: Vec<(OsString, OsString)> = [
+            ("JAVA_TOOL_OPTIONS", "-agentlib:jdwp=transport=dt_socket,server=y,address=5005"),
+            ("JDK_JAVA_OPTIONS", "-Dx=1"),
+            ("_JAVA_OPTIONS", "-Dy=1"),
+            ("LANG", "C"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let inherit = Env::inherit();
+        let keys = |env: Vec<(OsString, OsString)>| -> Vec<OsString> {
+            env.into_iter().map(|(k, _)| k).collect()
+        };
+        assert_eq!(keys(jvm_env(inherit.resolve(parent.clone()), &inherit)), ["LANG"]);
+        let passed = Env::clear().pass(["JAVA_TOOL_OPTIONS"]);
+        assert!(keys(jvm_env(passed.resolve(parent.clone()), &passed)).is_empty());
+        let set = Env::inherit().set("_JAVA_OPTIONS", "-Xmx64m");
+        assert_eq!(keys(jvm_env(set.resolve(parent), &set)), ["LANG", "_JAVA_OPTIONS"]);
+    }
+
+    #[test]
+    fn settings_that_would_change_the_agent_s_options_are_refused() {
+        let ok =
+            Java::new("demo.Harness", "jacoco/agent.jar", "demo.*:other.Thing").classpath(["c"]);
+        assert_eq!(ok.check(), Ok(()));
+        for bad in [
+            ok.clone().classpath(["a:b"]),
+            Java::new("demo.Harness", "jacoco/agent.jar", "demo.*,output=tcpserver")
+                .classpath(["c"]),
+            Java::new("demo.Harness", "jacoco/agent.jar", "demo.* x").classpath(["c"]),
+            Java::new("demo.Harness", "a=b.jar", "demo.*").classpath(["c"]),
+            Java::new("demo.Harness", "agent.jar", "").classpath(["c"]),
+            Java::new("", "agent.jar", "demo.*").classpath(["c"]),
+            Java::new("demo.Harness", "agent.jar", "demo.*"),
+        ] {
+            assert!(bad.check().is_err(), "{bad:?}");
+        }
+        let spec = WorkerSpec::java(ok);
+        let agent =
+            spec.args.iter().find(|a| a.to_string_lossy().starts_with("-javaagent:")).unwrap();
+        assert_eq!(
+            agent.to_string_lossy(),
+            "-javaagent:jacoco/agent.jar=includes=demo.*:other.Thing,excludes=EphyraWorker:\
+             EphyraWorker$*:MapGen:MapGen$*,output=none,sessionid=ephyra"
+        );
+    }
 }

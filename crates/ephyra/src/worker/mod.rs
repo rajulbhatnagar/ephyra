@@ -142,6 +142,8 @@ use std::{
     },
 };
 
+#[cfg(feature = "coverage-model")]
+pub use java::Java;
 pub use {
     failure::{
         Exit,
@@ -152,8 +154,6 @@ pub use {
     },
     leftover::Leftover,
 };
-#[cfg(feature = "coverage-model")]
-pub use java::Java;
 use {
     serde::{
         Serialize,
@@ -1029,15 +1029,9 @@ impl Worker {
             },
             _ => spec.program.clone(),
         };
-        #[allow(unused_mut)]
-        let mut env = spec.env.resolve(std::env::vars_os());
+        let env = spec.env.resolve(std::env::vars_os());
         #[cfg(feature = "coverage-model")]
-        if spec.jvm {
-            env.retain(|(key, _)| {
-                !java::JVM_OPTION_VARIABLES.iter().any(|v| key == v)
-                    || spec.env.set.iter().any(|(set, _)| set == key)
-            });
-        }
+        let env = if spec.jvm { java::jvm_env(env, &spec.env) } else { env };
         let mut command = Command::new(&program);
         command
             .args(&spec.args)
