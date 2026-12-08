@@ -162,7 +162,9 @@ pub(crate) fn header(bytes: &[u8], file_len: u64) -> Result<Header, Unread> {
         let named: Vec<&str> =
             VARIANTS.iter().filter(|(bit, _)| flags & bit != 0).map(|(_, name)| *name).collect();
         let named = if named.is_empty() { format!("flags {flags:#x}") } else { named.join(", ") };
-        return Err(Unread::Refused(format!("the profile is of a variant ephyra does not read: {named}")));
+        return Err(Unread::Refused(format!(
+            "the profile is of a variant ephyra does not read: {named}"
+        )));
     }
     let header_bytes = 8 * layout.header_words;
     if bytes.len() < header_bytes {
@@ -406,10 +408,8 @@ mod tests {
                     let expected: Vec<Record> = made
                         .iter()
                         .filter(|r| r.3 > 0)
-                        .map(|&(name_ref, func_hash, first, num)| Record {
-                            name_ref,
-                            func_hash,
-                            counters: first..first + num as usize,
+                        .map(|&(name_ref, func_hash, first, num)| {
+                            Record { name_ref, func_hash, counters: first..first + num as usize }
                         })
                         .collect();
                     assert_eq!(records, &expected);

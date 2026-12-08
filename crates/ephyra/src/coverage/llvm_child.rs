@@ -307,7 +307,9 @@ impl LlvmChild {
     fn build_model(&self, records: &[Record], notes: &mut Vec<String>) -> Model {
         let binary = self.binary.display();
         let sections = mapping::read_binary(&self.binary).unwrap_or_else(|why| {
-            notes.push(format!("the worker's binary could not be read for its names and regions: {why}"));
+            notes.push(format!(
+                "the worker's binary could not be read for its names and regions: {why}"
+            ));
             mapping::Sections::default()
         });
         let all_names = sections.names.as_deref().map(names::parse).unwrap_or_default();
@@ -393,7 +395,9 @@ impl LlvmChild {
                 // Not written yet, and nothing it ran can be lost so far.
                 Unread::Incomplete(_) if !requested && !wait => return,
                 Unread::Incomplete(why) => {
-                    format!("{why}: was it built with continuous-mode coverage (see `WorkerSpec::llvm_coverage`)?")
+                    format!(
+                        "{why}: was it built with continuous-mode coverage (see `WorkerSpec::llvm_coverage`)?"
+                    )
                 },
                 Unread::Refused(why) if state.layout.is_none() => {
                     let why = format!("the worker's profile is not read: {why}");
@@ -441,7 +445,12 @@ impl LlvmChild {
 
     /// The current process's counters over `range`; with `settle`, once two
     /// reads a millisecond apart agree (for at most [`SETTLE`]).
-    fn counters(&self, state: &State, range: &Range<usize>, settle: bool) -> Result<Vec<u64>, String> {
+    fn counters(
+        &self,
+        state: &State,
+        range: &Range<usize>,
+        settle: bool,
+    ) -> Result<Vec<u64>, String> {
         let p = state.process.as_ref().expect("a process");
         let (Some(file), Some(header)) = (&p.file, &p.header) else {
             return Err("its profile is not open".to_string());
@@ -451,7 +460,10 @@ impl LlvmChild {
             file.read_exact_at(&mut bytes, header.counter_offset(range.start)).map_err(|e| {
                 format!("the profile of worker process {} could not be read: {e}", p.pid)
             })?;
-            Ok(bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().expect("8"))).collect())
+            Ok(bytes
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().expect("8")))
+                .collect())
         };
         let mut now = read()?;
         if settle {
@@ -610,10 +622,8 @@ impl CoverageSource for LlvmChild {
             *slot = slot.saturating_add(n);
         }
         let outside = Delta::new(outside);
-        state.missing = state
-            .refused
-            .clone()
-            .or_else(|| state.process.as_ref().and_then(|p| p.lost.clone()));
+        state.missing =
+            state.refused.clone().or_else(|| state.process.as_ref().and_then(|p| p.lost.clone()));
         outside
     }
 
@@ -663,45 +673,79 @@ mod tests {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/llvm_child/classify.rs"));
     }
 
-    const INPUTS: [&str; 9] = ["", "12", "12345", "a@b", "a@b.com", "http://x", "zzz", "7", "x@y.com"];
+    const INPUTS: [&str; 9] =
+        ["", "12", "12345", "a@b", "a@b.com", "http://x", "zzz", "7", "x@y.com"];
 
     /// The child, built once with rustc (as the RFC's spike built it): its path, or
     /// `None` (with a notice) when rustc cannot build an instrumented binary here.
     fn child() -> Option<&'static PathBuf> {
         static CHILD: OnceLock<Option<(tempfile::TempDir, PathBuf)>> = OnceLock::new();
-        CHILD
-            .get_or_init(|| {
-                let dir = tempfile::tempdir().expect("a temporary directory");
-                let out = dir.path().join("child");
-                let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/llvm_child/child.rs");
-                let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-                // The flags of this test binary's profile, so the code is the same.
-                let built = std::process::Command::new(&rustc)
-                    .args(["--edition", "2024", "-C", "instrument-coverage"])
-                    .args(["-C", "llvm-args=-runtime-counter-relocation"])
-                    .args(["-C", "opt-level=0", "-C", "debug-assertions=on"])
-                    .args(["-C", "overflow-checks=on", "-o"])
-                    .arg(&out)
-                    .arg(source)
-                    .env_remove("RUSTFLAGS")
-                    .output();
-                match built {
-                    Ok(o) if o.status.success() => Some((dir, out)),
-                    Ok(o) => {
-                        eprintln!(
-                            "llvm child test skipped: rustc could not build the child: {}",
-                            String::from_utf8_lossy(&o.stderr)
-                        );
-                        None
-                    },
-                    Err(e) => {
-                        eprintln!("llvm child test skipped: no rustc ({rustc:?}): {e}");
-                        None
-                    },
-                }
-            })
-            .as_ref()
-            .map(|(_, path)| path)
+        CHILD.get_or_init(|| build(None)).as_ref().map(|(_, path)| path)
+    }
+
+    /// Build the child with rustc, or with the rustup toolchain `toolchain`.
+    fn build(toolchain: Option<&str>) -> Option<(tempfile::TempDir, PathBuf)> {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let out = dir.path().join("child");
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/llvm_child/child.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        let mut command = std::process::Command::new(&rustc);
+        if let Some(toolchain) = toolchain {
+            command.arg(format!("+{toolchain}")).env_remove("RUSTUP_TOOLCHAIN");
+        }
+        // The flags of this test binary's profile, so the code is the same.
+        let built = command
+            .args(["--edition", "2024", "-C", "instrument-coverage"])
+            .args(["-C", "llvm-args=-runtime-counter-relocation"])
+            .args(["-C", "opt-level=0", "-C", "debug-assertions=on"])
+            .args(["-C", "overflow-checks=on", "-o"])
+            .arg(&out)
+            .arg(source)
+            .env_remove("RUSTFLAGS")
+            .output();
+        match built {
+            Ok(o) if o.status.success() => Some((dir, out)),
+            Ok(o) => {
+                eprintln!(
+                    "llvm child test skipped: rustc could not build the child: {}",
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                None
+            },
+            Err(e) => {
+                eprintln!("llvm child test skipped: no rustc ({rustc:?}): {e}");
+                None
+            },
+        }
+    }
+
+    /// The raw profile version the current process of `source` wrote.
+    fn version(source: &LlvmChild) -> Option<u64> {
+        source.lock().layout.as_ref().map(|(h, _)| h.layout.version)
+    }
+
+    /// The child built by each toolchain `EPHYRA_TEST_LLVM_TOOLCHAINS` names
+    /// (comma-separated rustup toolchains: `1.88` writes version 10, with LLVM 20)
+    /// runs, for each input, what the code says, and the same in fresh processes.
+    /// Nothing to do without the variable.
+    #[test]
+    fn other_llvm_versions_read_the_same() {
+        let toolchains = std::env::var("EPHYRA_TEST_LLVM_TOOLCHAINS").unwrap_or_default();
+        for toolchain in toolchains.split(',').filter(|t| !t.is_empty()) {
+            let (_dir, other) = build(Some(toolchain)).expect("the toolchain builds the child");
+            let (mut warm, source) = spawn(&other, Restart::AfterWorkerFailure);
+            let model = source.model();
+            let deltas = cases(&mut warm, &*source, &INPUTS);
+            check_against_code(&model, &deltas, toolchain);
+            let (mut fresh, fresh_source) = spawn(&other, Restart::EveryCase);
+            assert_eq!(cases(&mut fresh, &*fresh_source, &INPUTS), deltas, "{toolchain}");
+            eprintln!(
+                "llvm child: {toolchain} wrote raw profile version {:?}; {} inputs read as the \
+                 code says, warm and in fresh processes",
+                warm.llvm_source().as_deref().and_then(version),
+                INPUTS.len()
+            );
+        }
     }
 
     fn spawn(child: &PathBuf, restart: Restart) -> (Worker, Arc<dyn CoverageSource>) {
@@ -737,6 +781,54 @@ mod tests {
             .filter(|((file, _), count)| files[*file].ends_with("classify.rs") && *count > 0)
             .map(|((_, line), count)| (line, count))
             .collect()
+    }
+
+    /// The code regions of `classify.rs` in the function named `name`, as
+    /// `(first line, last line, count)`, in `delta`.
+    fn regions(model: &Model, delta: &Delta, name: &str) -> Vec<(u32, u32, u64)> {
+        let (i, f) =
+            model.functions().iter().enumerate().find(|(_, f)| f.name.ends_with(name)).unwrap();
+        let mapped = model.mapped(i).expect("mapped");
+        let files = model.map().unwrap().files();
+        let mut values = Vec::new();
+        if !delta.fill(&f.counters, &mut values) {
+            values = vec![0; f.counters.len()];
+        }
+        mapped
+            .regions
+            .iter()
+            .filter(|r| {
+                r.kind == super::super::model::Kind::Code && files[r.file].ends_with("classify.rs")
+            })
+            .map(|r| (r.start_line, r.end_line, mapped.eval(r.counter, &values)))
+            .collect()
+    }
+
+    /// What the code of `classify.rs` says each input runs, whatever regions the
+    /// compiler drew: line 11 runs for the empty input only, the arm that returns
+    /// the input's class runs, and a region over line 16 counts the digits.
+    fn check_against_code(model: &Model, deltas: &[Delta], what: &str) {
+        for (input, delta) in INPUTS.iter().zip(deltas) {
+            let regions = regions(model, delta, "classify::classify");
+            let runs = |line: u32| regions.iter().any(|&(a, b, n)| a <= line && line <= b && n > 0);
+            let starts = |line: u32| regions.iter().any(|&(a, _, n)| a == line && n > 0);
+            assert_eq!(runs(11), input.is_empty(), "{what} {input:?} {regions:?}");
+            let arm = match classify::classify(input) {
+                "empty" => 11,
+                "num" | "bignum" => 20,
+                "email" | "email.com" => 22,
+                "url" => 24,
+                _ => 26,
+            };
+            assert!(starts(arm), "{what} {input:?}: line {arm} in {regions:?}");
+            let digits = input.chars().filter(char::is_ascii_digit).count() as u64;
+            if digits > 0 {
+                assert!(
+                    regions.iter().any(|&(a, b, n)| a <= 16 && 16 <= b && n == digits),
+                    "{what} {input:?}: {digits} digits in {regions:?}"
+                );
+            }
+        }
     }
 
     /// Run every input as one bracketed case: the deltas.
@@ -800,14 +892,8 @@ mod tests {
         }
         #[cfg(not(ephyra_instrumented))]
         {
-            // Without counters of its own, the test checks the lines against the code:
-            // line 11 returns for the empty input, line 16 counts the digits.
-            for (input, l) in INPUTS.iter().zip(&warm_lines) {
-                assert_eq!(l.contains_key(&11), input.is_empty(), "{input:?} {l:?}");
-                let digits = input.chars().filter(char::is_ascii_digit).count() as u64;
-                assert_eq!(l.get(&16).copied().unwrap_or(0), digits, "{input:?} {l:?}");
-                let _ = classify::classify(input);
-            }
+            // Without counters of its own, the test checks the lines against the code.
+            check_against_code(&model, &warm, "this rustc's child:");
             eprintln!("llvm child: not instrumented, so no in-process comparison");
         }
 

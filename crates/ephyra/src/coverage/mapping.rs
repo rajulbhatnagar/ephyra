@@ -80,8 +80,7 @@ pub(crate) struct Sections {
 pub(crate) fn read_binary(path: &std::path::Path) -> Result<Sections, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let cache = object::ReadCache::new(file);
-    let binary =
-        object::File::parse(&cache).map_err(|e| format!("{}: {e}", path.display()))?;
+    let binary = object::File::parse(&cache).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut sections = Sections::default();
     for section in binary.sections() {
         let name = section.name().unwrap_or("");
@@ -523,7 +522,8 @@ mod tests {
         assert!(parse(&covmap_of(&blob), &[]).is_err());
 
         let (covmap, _) = sample();
-        let filenames_ref = super::super::names::name_ref(&filenames_blob(&["/work", "src/lib.rs"]));
+        let filenames_ref =
+            super::super::names::name_ref(&filenames_blob(&["/work", "src/lib.rs"]));
         let covfun_of = |data: &[u8]| {
             let mut covfun = Vec::new();
             covfun.extend_from_slice(&0x1111u64.to_le_bytes());

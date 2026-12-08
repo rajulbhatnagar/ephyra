@@ -531,8 +531,8 @@ impl Worker {
         let llvm = match spec.llvm_binary.as_mut() {
             Some(binary) => {
                 *binary = here.join(&*binary);
-                let source = crate::coverage::llvm_child::LlvmChild::new(binary.clone())
-                    .map_err(|error| {
+                let source = crate::coverage::llvm_child::LlvmChild::new(binary.clone()).map_err(
+                    |error| {
                         WorkerFailure {
                             kind: FailureKind::Spawn(io::Error::new(
                                 error.kind(),
@@ -542,7 +542,8 @@ impl Worker {
                             served: 0,
                             stderr: Tail::default(),
                         }
-                    })?;
+                    },
+                )?;
                 Some(Arc::new(source))
             },
             None => None,
@@ -612,6 +613,12 @@ impl Worker {
             return crate::config::SourceHandle::new(Arc::clone(llvm) as _);
         }
         crate::config::SourceHandle::new(Arc::clone(&self.coverage) as _)
+    }
+
+    /// The LLVM child source, for tests that look inside it.
+    #[cfg(all(test, feature = "coverage"))]
+    pub(crate) fn llvm_source(&self) -> Option<Arc<crate::coverage::llvm_child::LlvmChild>> {
+        self.llvm.clone()
     }
 
     /// An observer for [`Config::observer`](crate::Config::observer), so the report
