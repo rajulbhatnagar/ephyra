@@ -1083,15 +1083,19 @@ mod contract {
             ("crash", |x| Action::ReplyThenCrash(x, libc::SIGSEGV), 6),
             ("stray", Action::ReplyThenStray, 6),
             // A closed stdout with a request in flight costs the call's whole limit.
-            ("close", Action::ReplyThenClose, 2),
+            ("close", Action::ReplyThenClose, 3),
         ];
         for (kind, late, runs) in kinds {
             for slow in [false, true] {
+                // Runs in which a 7 was followed by another call, so its death or stray
+                // output had a call to be noticed by: a seed may draw no 7 at all.
+                let mut exercised = 0;
                 for run in 0..runs {
                     let mut w = Worker::spawn(spec(dir.path())).unwrap();
                     let config = Config::default().seed(seed ^ run).tests(40).no_regressions();
-                    let warnings = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-                    let seen = warnings.clone();
+                    // (notes so far, whether the last call was a 7, 7s followed by a call)
+                    let state = std::sync::Arc::new(std::sync::Mutex::new((0usize, false, 0usize)));
+                    let seen = state.clone();
                     let report = check(&config, gens::int(0i64..=9), move |x| {
                         let action = if x == 7 { late(x) } else { Action::Reply(x) };
                         let step = Step { stderr: Vec::new(), action, wait: false };
@@ -1099,13 +1103,20 @@ mod contract {
                         if slow {
                             std::thread::sleep(LATE * 3);
                         }
-                        *seen.lock().unwrap() = w.warnings().len();
+                        let mut seen = seen.lock().unwrap();
+                        seen.2 += usize::from(seen.1);
+                        *seen = (w.warnings().len(), x == 7, seen.2);
                         got == x
                     });
                     let at = format!("{kind}, slow {slow}, run {run}");
                     assert!(report.failure.is_none(), "{at}: {report}");
-                    assert!(*warnings.lock().unwrap() >= 1, "{at}: nothing noted");
+                    let (noted, _, followed) = *state.lock().unwrap();
+                    if followed > 0 {
+                        exercised += 1;
+                        assert!(noted >= 1, "{at}: {followed} late actions, nothing noted");
+                    }
                 }
+                assert!(exercised > 0, "{kind}, slow {slow}: no run drew a 7 before its last call");
             }
         }
     }
