@@ -118,17 +118,25 @@ const MAX_RESERVE: usize = 4096;
 /// The most lines one region may span: a region over more is corrupt (the
 /// grid and the line counts visit each of its lines).
 pub(crate) const MAX_REGION_LINES: u64 = 1 << 20;
+/// The most lines the regions of one function, and of a whole mapping, may
+/// span in all (each region counts its lines plus one): what the line counts
+/// of one function and the grid of all of them visit.
+const MAX_FUNCTION_LINES: u64 = 1 << 22;
+const MAX_MAPPING_LINES: u64 = 1 << 27;
 
 /// Parse the two sections. They need not be trusted (the binary of a worker,
 /// say): sizes and counts are checked against the bytes they describe, the
 /// filenames tables inflate to at most their declared size, the file names
-/// take at most [`MAX_FILENAMES`] bytes in all, and a region spans at most
-/// [`MAX_REGION_LINES`] lines; anything else is an error.
+/// take at most [`MAX_FILENAMES`] bytes in all, a region spans at most
+/// [`MAX_REGION_LINES`] lines, and the regions of a function and of the
+/// mapping at most [`MAX_FUNCTION_LINES`] and [`MAX_MAPPING_LINES`] in all;
+/// anything else is an error.
 pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
     let mut mapping = Mapping::default();
     // filenames_ref -> indices into mapping.files
     let mut tables: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut budget = MAX_FILENAMES;
+    let mut lines = MAX_MAPPING_LINES;
     let mut pos = 0;
     while pos + 16 <= covmap.len() {
         let filenames_size = u32_at(covmap, pos + 4)? as usize;
@@ -156,7 +164,7 @@ pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
         let Some(table) = tables.get(&filenames_ref) else {
             continue;
         };
-        let function = decode_function(data, table)?;
+        let function = decode_function(data, table, &mut lines)?;
         mapping.index.entry((name_ref, func_hash)).or_insert(mapping.functions.len());
         mapping.functions.push(function);
     }
@@ -219,7 +227,14 @@ fn decode_counter(encoded: u64) -> Result<Counter, String> {
     })
 }
 
-fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, String> {
+/// One function record's regions; the lines they span are charged to
+/// `lines`, what the mapping may still span.
+fn decode_function(
+    data: &[u8],
+    table: &[usize],
+    lines: &mut u64,
+) -> Result<MappedFunction, String> {
+    let mut own = MAX_FUNCTION_LINES;
     let (file_count, mut pos) = uleb(data, 0)?;
     // Each file id and each expression operand takes at least a byte.
     let mut files = Vec::with_capacity(bounded(file_count, data.len()));
@@ -284,6 +299,14 @@ fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, Strin
             if num_lines > MAX_REGION_LINES {
                 return Err(format!("a region spans {num_lines} lines"));
             }
+            let spans = |left: &mut u64, of: &str| {
+                *left = left.checked_sub(num_lines + 1).ok_or_else(|| {
+                    format!("the regions of {of} span more than its limit of lines")
+                })?;
+                Ok::<(), String>(())
+            };
+            spans(&mut own, "a function")?;
+            spans(lines, "the mapping")?;
             let end_line = line.checked_add(num_lines).map(u32::try_from);
             let (Ok(start_line), Some(Ok(end_line))) = (u32::try_from(line), end_line) else {
                 return Err("region line out of range".to_string());
@@ -614,6 +637,21 @@ mod tests {
             }
             assert!(parse(&covmap, &covfun_of(&data)).is_err(), "{line_delta} {num_lines}");
         }
+        // 4096 regions of 2^20 lines each, over every line: more than a function spans.
+        let mut data = Vec::new();
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 0);
+        put_uleb(&mut data, 4096);
+        for _ in 0..4096 {
+            put_uleb(&mut data, 1);
+            put_uleb(&mut data, 1 << 20);
+            put_uleb(&mut data, 1);
+            put_uleb(&mut data, 1 << 20);
+            put_uleb(&mut data, 2);
+        }
+        let why = parse(&covmap, &covfun_of(&data)).unwrap_err();
+        assert!(why.contains("a function"), "{why}");
     }
 
     #[cfg(ephyra_instrumented)]
