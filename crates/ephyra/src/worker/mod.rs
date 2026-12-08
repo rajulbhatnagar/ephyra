@@ -146,6 +146,10 @@ const TICK: Duration = Duration::from_millis(5);
 /// How long the driver waits for a killed worker to be reapable before it gives up on it.
 const REAP_BOUND: Duration = Duration::from_secs(5);
 
+/// How long a call waits, once the worker's stdin is closed under a request, for the
+/// worker's exit to show.
+const BROKEN_PIPE_WAIT: Duration = Duration::from_millis(100);
+
 /// The environment of a worker: cleared (the default) or inherited, then the variables
 /// passed through from this process, the ones set, and the ones removed, in that order.
 #[derive(Clone, Debug)]
@@ -226,9 +230,12 @@ pub enum Restart {
     /// [`Worker::recycle`] when a property wants a fresh one.
     #[default]
     AfterWorkerFailure,
-    /// Also after every `n` requests answered, for slow leaks.
+    /// Also after every `n` requests answered, for slow leaks. `EveryN(0)` is
+    /// `EveryN(1)`.
     EveryN(u64),
-    /// Before every request: full isolation, at the cost of a start per input.
+    /// Before every request: full isolation, at the cost of a start (and a stop) per
+    /// input. A worker that does not exit when its stdin closes costs the
+    /// [grace](WorkerSpec::grace) period at each stop.
     EveryCase,
 }
 
@@ -250,7 +257,9 @@ pub struct WorkerSpec {
 
 impl WorkerSpec {
     /// Run `program`: a name looked up in `PATH`, or a path. A relative path with a
-    /// directory part is taken relative to [`cwd`](Self::cwd) when one is set.
+    /// directory part is taken relative to [`cwd`](Self::cwd) when one is set. Relative
+    /// paths (`cwd`, [`state_dir`](Self::state_dir)) are resolved against this process's
+    /// working directory when the worker is spawned.
     pub fn new(program: impl Into<PathBuf>) -> Self {
         WorkerSpec {
             program: program.into(),
@@ -341,7 +350,8 @@ pub struct WorkerStats {
     pub answered: u64,
     /// Calls that failed.
     pub failures: u64,
-    /// Workers found dead, or talking out of turn, between requests.
+    /// Notes in [`Worker::warnings`]: workers found dead or talking out of turn between
+    /// requests, deaths not blamed on the input in flight, and stops that were not clean.
     pub between_requests: u64,
 }
 
@@ -379,7 +389,12 @@ impl std::fmt::Debug for Worker {
 impl Worker {
     /// Start a worker. A recorded worker that outlived the process that started it is
     /// reported in [`leftovers`](Self::leftovers) and on stderr.
-    pub fn spawn(spec: WorkerSpec) -> Result<Worker, WorkerFailure> {
+    pub fn spawn(mut spec: WorkerSpec) -> Result<Worker, WorkerFailure> {
+        // Relative paths are this process's, now, whatever it does with its working
+        // directory later.
+        let here = std::env::current_dir().unwrap_or_default();
+        spec.cwd = spec.cwd.map(|dir| here.join(dir));
+        spec.state_dir = spec.state_dir.map(|dir| here.join(dir));
         let leftovers = spec.state_dir.as_deref().map(leftover::scan).unwrap_or_default();
         for left in &leftovers {
             eprintln!(
@@ -418,6 +433,7 @@ impl Worker {
         let (request, served, output) = self.exchange(&input)?;
         serde_json::from_value(output).map_err(|e| {
             self.stats.failures += 1;
+            self.stats.answered -= 1;
             let mut live = self.live.take();
             let stderr = live.as_mut().map_or_else(Tail::default, |live| {
                 live.teardown();
@@ -425,7 +441,11 @@ impl Worker {
             });
             WorkerFailure {
                 kind: FailureKind::Protocol {
-                    detail: format!("its output does not have the expected type: {e}"),
+                    // serde quotes parts of the output as they are: escape them.
+                    detail: format!(
+                        "its output does not have the expected type: {}",
+                        failure::escape(e.to_string().as_bytes()).replace('\n', "\\n")
+                    ),
                 },
                 request,
                 served,
@@ -471,8 +491,9 @@ impl Worker {
         self.stats
     }
 
-    /// Workers found dead, or talking out of turn, between requests; none of them was
-    /// blamed on an input.
+    /// What workers did that was not blamed on an input: died or wrote to stdout between
+    /// requests, died with a request in flight that then succeeded on a fresh worker, or
+    /// did not exit cleanly when replaced by the restart policy.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -486,18 +507,44 @@ impl Worker {
     /// One request and its reply: the request id, how many requests the worker had
     /// answered before, and the reply's output.
     fn exchange(&mut self, input: &Value) -> Result<(u64, u64, Value), WorkerFailure> {
-        self.retire_if_due();
         self.check_between_requests();
+        self.retire_if_due();
+        let result = match self.attempt(input) {
+            // A worker that had answered before and died with this request in flight may
+            // have been dying already, from what followed its last reply: the death comes
+            // too late to tell. The request goes once more to a fresh worker, and only a
+            // crash there is blamed on it.
+            Err(first) if matches!(first.kind, FailureKind::Crashed { .. }) && first.served > 0 => {
+                let retried = self.attempt(input);
+                if let (Ok((request, _, _)), FailureKind::Crashed { exit }) = (&retried, &first.kind)
+                {
+                    self.warn(format!(
+                        "worker {exit} with request {} in flight, after answering {} request{}; \
+                         the same input then succeeded on a fresh worker (request {request}), \
+                         so the death is not blamed on it",
+                        first.request,
+                        first.served,
+                        plural(first.served)
+                    ));
+                }
+                retried
+            },
+            result => result,
+        };
+        if result.is_err() {
+            self.stats.failures += 1;
+        }
+        result
+    }
+
+    /// One request to the current worker (started first if there is none): the request
+    /// id, how many requests the worker had answered before, and the reply's output.
+    fn attempt(&mut self, input: &Value) -> Result<(u64, u64, Value), WorkerFailure> {
         let id = self.next_id;
         self.next_id += 1;
         let mut live = match self.live.take() {
             Some(live) => live,
-            None => {
-                self.start().map_err(|f| {
-                    self.stats.failures += 1;
-                    WorkerFailure { request: id, ..f }
-                })?
-            },
+            None => self.start().map_err(|f| WorkerFailure { request: id, ..f })?,
         };
         let limit = if live.served == 0 {
             self.spec.timeout.saturating_add(self.spec.startup_timeout)
@@ -511,41 +558,57 @@ impl Worker {
             live.teardown();
             WorkerFailure { kind, request: id, served, stderr: live.tail.tail() }
         };
-        let result = match live.transact(&line, limit, self.spec.max_message) {
+        let output = match live.transact(&line, limit, self.spec.max_message) {
             Ok(reply) => {
-                match parse_reply(&reply, id) {
-                    Ok(output) => Ok(output),
-                    Err(detail) => Err(failed(&mut live, FailureKind::Protocol { detail })),
-                }
+                parse_reply(&reply, id)
+                    .map_err(|detail| failed(&mut live, FailureKind::Protocol { detail }))?
             },
-            Err(kind) => Err(failed(&mut live, kind)),
+            Err(kind) => return Err(failed(&mut live, kind)),
         };
-        match result {
-            Ok(output) => {
-                live.served += 1;
-                self.stats.answered += 1;
-                self.live = Some(live);
-                Ok((id, served, output))
-            },
-            Err(failure) => {
-                self.stats.failures += 1;
-                Err(failure)
-            },
-        }
+        live.served += 1;
+        self.stats.answered += 1;
+        self.live = Some(live);
+        Ok((id, served, output))
     }
 
-    /// Stop a worker the restart policy says is due for replacement.
+    /// Note something a worker did that is not blamed on an input.
+    fn warn(&mut self, note: String) {
+        self.stats.between_requests += 1;
+        eprintln!("ephyra: warning [worker_between_requests]: {note}");
+        self.warnings.push(note);
+    }
+
+    /// Stop a worker the restart policy says is due for replacement. A worker that does
+    /// not then exit with code 0 by itself is noted.
     fn retire_if_due(&mut self) {
         let Some(live) = &self.live else {
             return;
         };
+        let served = live.served;
         let due = match self.spec.restart {
             Restart::AfterWorkerFailure => false,
-            Restart::EveryN(n) => live.served >= n.max(1),
-            Restart::EveryCase => live.served > 0,
+            Restart::EveryN(n) => served >= n.max(1),
+            Restart::EveryCase => served > 0,
         };
-        if due {
-            self.recycle();
+        if !due {
+            return;
+        }
+        match self.stop() {
+            Some(Stopped { exit: Exit::Code(0), killed: false }) | None => {},
+            Some(Stopped { killed: true, .. }) => {
+                self.warn(format!(
+                    "worker did not exit within {} of its stdin closing, when it was replaced \
+                     after answering {served} request{}, and was killed",
+                    failure::millis(self.spec.grace),
+                    plural(served)
+                ));
+            },
+            Some(Stopped { exit, .. }) => {
+                self.warn(format!(
+                    "worker {exit} when it was replaced after answering {served} request{}",
+                    plural(served)
+                ));
+            },
         }
     }
 
@@ -561,13 +624,11 @@ impl Worker {
         let note = format!(
             "worker {what} after answering {} request{}; a fresh worker took the next one",
             live.served,
-            if live.served == 1 { "" } else { "s" }
+            plural(live.served)
         );
         live.teardown();
         self.live = None;
-        self.stats.between_requests += 1;
-        eprintln!("ephyra: warning [worker_between_requests]: {note}");
-        self.warnings.push(note);
+        self.warn(note);
     }
 
     fn start(&mut self) -> Result<Live, WorkerFailure> {
@@ -583,6 +644,12 @@ impl Worker {
             return Err(spawn_failure(io::Error::other(
                 "SIGPIPE has its default action in this process, so a worker that dies \
                  while a request is written would kill it; ignore SIGPIPE (Rust's default)",
+            )));
+        }
+        if sys::children_reaped_automatically() {
+            return Err(spawn_failure(io::Error::other(
+                "SIGCHLD is ignored (or SA_NOCLDWAIT is set) in this process, so the kernel \
+                 reaps a worker as it exits, and its exit status and process group are lost",
             )));
         }
         let spec = &self.spec;
@@ -671,20 +738,7 @@ pub fn seed_of<T: Serialize + ?Sized>(input: &T) -> Result<u64, serde_json::Erro
 
 fn write_canonical(out: &mut Vec<u8>, value: &Value) {
     match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push(b'{');
-            for (i, key) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                out.extend_from_slice(Value::String(key.clone()).to_string().as_bytes());
-                out.push(b':');
-                write_canonical(out, &map[key]);
-            }
-            out.push(b'}');
-        },
+        Value::Object(map) => write_object(out, map.iter()),
         Value::Array(items) => {
             out.push(b'[');
             for (i, item) in items.iter().enumerate() {
@@ -697,6 +751,23 @@ fn write_canonical(out: &mut Vec<u8>, value: &Value) {
         },
         scalar => out.extend_from_slice(scalar.to_string().as_bytes()),
     }
+}
+
+/// An object with its keys sorted, whatever order `entries` come in (with serde_json's
+/// `preserve_order`, the insertion order).
+fn write_object<'a>(out: &mut Vec<u8>, entries: impl Iterator<Item = (&'a String, &'a Value)>) {
+    let mut entries: Vec<_> = entries.collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    out.push(b'{');
+    for (i, (key, value)) in entries.into_iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(Value::String(key.clone()).to_string().as_bytes());
+        out.push(b':');
+        write_canonical(out, value);
+    }
+    out.push(b'}');
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -788,7 +859,7 @@ impl Live {
         limit: Duration,
         max: usize,
     ) -> Result<Vec<u8>, FailureKind> {
-        let deadline = Instant::now() + limit;
+        let mut deadline = later(limit);
         let mut written = 0;
         let mut broken_stdin = false;
         loop {
@@ -846,7 +917,12 @@ impl Live {
             if stdin.is_some_and(|i| ready[i].write) {
                 match self.write_some(&request[written..]) {
                     Ok(n) => written += n,
-                    Err(_) => broken_stdin = true,
+                    Err(_) => {
+                        // The request cannot arrive whole now: wait only for the exit, if
+                        // that is what closed the pipe.
+                        broken_stdin = true;
+                        deadline = deadline.min(later(BROKEN_PIPE_WAIT));
+                    },
                 }
             }
             if stdout.is_some_and(|i| ready[i].read) {
@@ -953,7 +1029,7 @@ impl Live {
     /// it down.
     fn stop(&mut self, grace: Duration) -> Stopped {
         self.stdin = None;
-        let deadline = Instant::now() + grace;
+        let deadline = later(grace);
         let mut exited = self.exited();
         while exited.is_none() && Instant::now() < deadline {
             let mut fds = Vec::new();
@@ -991,7 +1067,7 @@ impl Live {
             return Exit::Unknown;
         }
         sys::kill_group(self.pid);
-        let deadline = Instant::now() + REAP_BOUND;
+        let deadline = later(REAP_BOUND);
         let exit = loop {
             match sys::exited(self.pid) {
                 Ok(Some(exit)) => break Some(exit),
@@ -1027,6 +1103,16 @@ impl Drop for Live {
     fn drop(&mut self) {
         self.teardown();
     }
+}
+
+/// `now + d`, or a time far enough away when that does not fit.
+fn later(d: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(d).or_else(|| now.checked_add(Duration::from_secs(1 << 32))).unwrap_or(now)
+}
+
+fn plural(n: u64) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
 fn oversize(max: usize) -> FailureKind {
@@ -1076,6 +1162,11 @@ mod tests {
         assert_eq!(text, expected);
         let value: Value = serde_json::from_str(r#"{"b":1,"a":2}"#).unwrap();
         assert_eq!(seed_of(&value).unwrap(), seed);
+        // Entries out of order, as `preserve_order` keeps them, are written sorted.
+        let (b, a, one, two) = ("b".to_string(), "a".to_string(), Value::from(1), Value::from(2));
+        let mut object = Vec::new();
+        write_object(&mut object, [(&b, &one), (&a, &two)].into_iter());
+        assert_eq!(object, br#"{"a":2,"b":1}"#);
         assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
     }

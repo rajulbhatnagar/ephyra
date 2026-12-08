@@ -252,8 +252,8 @@ pub(super) fn millis(d: Duration) -> String {
 
 /// Escape untrusted bytes for a report: printable text stays, `\n` and `\t` stay, a
 /// backslash doubles, an ASCII control character or a byte that is not UTF-8 becomes
-/// `\xNN`, and a Unicode control or bidirectional formatting character becomes
-/// `\u{N}`. Nothing a worker writes can then move the cursor, recolour a terminal or
+/// `\xNN`, and a Unicode control character, format character (bidirectional marks,
+/// zero-width characters, tags) or line separator becomes `\u{N}`. Nothing a worker writes can then move the cursor, recolour a terminal or
 /// reorder the text around it.
 pub fn escape(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
@@ -276,13 +276,34 @@ pub fn escape(bytes: &[u8]) -> String {
     out
 }
 
-/// Invisible characters that change how the text around them reads: zero-width and
-/// bidirectional marks, embeddings, overrides and isolates, line and paragraph
-/// separators, and the byte order mark.
+/// Invisible characters that change how the text around them reads: Unicode's format
+/// characters (general category Cf: soft hyphen, zero-width and bidirectional marks,
+/// embeddings, overrides and isolates, the byte order mark, tag characters...) and the
+/// line and paragraph separators.
 fn is_format(c: char) -> bool {
     matches!(
-        c,
-        '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        c as u32,
+        0x00ad
+            | 0x0600..=0x0605
+            | 0x061c
+            | 0x06dd
+            | 0x070f
+            | 0x0890..=0x0891
+            | 0x08e2
+            | 0x180e
+            | 0x200b..=0x200f
+            | 0x2028..=0x202e
+            | 0x2060..=0x2064
+            | 0x2066..=0x206f
+            | 0xfeff
+            | 0xfff9..=0xfffb
+            | 0x110bd
+            | 0x110cd
+            | 0x13430..=0x1343f
+            | 0x1bca0..=0x1bca3
+            | 0x1d173..=0x1d17a
+            | 0xe0001
+            | 0xe0020..=0xe007f
     )
 }
 
@@ -311,6 +332,7 @@ mod tests {
         assert_eq!(escape(b"a\\b"), "a\\\\b");
         assert_eq!(escape(b"\xff\xfe"), "\\xff\\xfe");
         assert_eq!(escape("é\u{202e}\u{85}".as_bytes()), "é\\u{202e}\\u{85}");
+        assert_eq!(escape("\u{61c}\u{ad}\u{e0041}".as_bytes()), "\\u{61c}\\u{ad}\\u{e0041}");
         // A cut through a character: its bytes are escaped one by one.
         assert_eq!(escape(&"é".as_bytes()[1..]), "\\xa9");
     }

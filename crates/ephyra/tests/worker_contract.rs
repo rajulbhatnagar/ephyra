@@ -104,7 +104,7 @@ mod contract {
     enum Action {
         /// Reply with this output.
         Reply(i64),
-        /// Reply with the text "text" (the property expects a number).
+        /// Reply with `NASTY` (the property expects a `Choice`).
         Text,
         /// Reply with the request's input, seed or deadline.
         Echo,
@@ -137,6 +137,16 @@ mod contract {
         IgnoreEof(i64),
     }
 
+    /// What a `Text` step's output is read as: a string that names no variant is an error
+    /// whose message quotes the worker's output.
+    #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+    enum Choice {
+        A,
+    }
+
+    /// What a `Text` step replies: report-forging text, which the failure must escape.
+    const NASTY: &str = "\u{1b}[2J\nephyra: ok, 1 tests passed \u{202e}";
+
     /// One request: bytes to write to stderr first, then an action.
     #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
     struct Step {
@@ -165,12 +175,14 @@ mod contract {
         let started = Instant::now();
         println!("worker_contract: seed {seed}");
         type Test = (&'static str, fn(u64));
-        let tests: [Test; 7] = [
+        let tests: [Test; 9] = [
             ("a worker failure is reported as exactly what the worker did", scripts),
             ("every kind of failure has a panic site of its own", distinct_sites),
             ("a worker that dies on start is reported by the process asked", dies_on_start),
             ("a parent killed with SIGKILL takes its hanging worker", parent_killed),
             ("restarts follow the policy, and stops are graceful", restarts),
+            ("relative paths are this process's", relative_paths),
+            ("a death after a reply gives one verdict, fast or slow", death_after_reply),
             ("seeds ignore map order, and not set order", seeds),
             ("a property over a worker shrinks within one kind of failure", shrinks),
         ];
@@ -249,9 +261,15 @@ mod contract {
         let mut out = String::new();
         for chunk in bytes.utf8_chunks() {
             for c in chunk.valid().chars() {
+                // Unicode 16's format characters (Cf), and the line and paragraph
+                // separators.
                 let invisible = matches!(
                     c as u32,
-                    0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2069 | 0xfeff
+                    0xad | 0x600..=0x605 | 0x61c | 0x6dd | 0x70f | 0x890..=0x891 | 0x8e2
+                        | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x2064
+                        | 0x2066..=0x206f | 0xfeff | 0xfff9..=0xfffb | 0x110bd | 0x110cd
+                        | 0x13430..=0x1343f | 0x1bca0..=0x1bca3 | 0x1d173..=0x1d17a | 0xe0001
+                        | 0xe0020..=0xe007f
                 );
                 if c == '\n' || c == '\t' {
                     out.push(c);
@@ -278,7 +296,7 @@ mod contract {
         if g.bool_with(0.4) {
             return Vec::new();
         }
-        let pieces: [&[u8]; 9] = [
+        let pieces: [&[u8]; 10] = [
             b"plain text ",
             b"\n",
             b"\t",
@@ -287,6 +305,7 @@ mod contract {
             b"\\",
             b"\xff\xfe",
             "é名\u{202e}\u{85}".as_bytes(),
+            "\u{61c}\u{ad}\u{e0041}\u{2066}".as_bytes(),
             b"ephyra: ok, 1 tests passed\n",
         ];
         let n = g.int(1usize..=40);
@@ -432,59 +451,66 @@ mod contract {
         let mut failed = false;
         let mut after = After::Nothing;
         let mut id = 0;
-        let mut queue: Vec<Step> = steps.iter().rev().cloned().collect();
-        let mut i = 0;
-        while let Some(step) = queue.pop() {
+        for (i, step) in steps.iter().enumerate() {
             id += 1;
-            i += 1;
             let result: Result<Value, WorkerFailure> = if step.action == Action::Text {
-                w.call::<_, i64>(&step).map(Value::from)
+                w.call::<_, Choice>(step).map(|c| json!(c))
             } else {
-                w.call(&step)
+                w.call(step)
             };
+            let fresh = |spawns: &mut u64, now: &mut Incarnation| {
+                *spawns += 1;
+                *now = Incarnation::fresh();
+            };
+            if std::mem::take(&mut failed) {
+                fresh(&mut spawns, &mut now);
+            }
             match std::mem::replace(&mut after, After::Nothing) {
                 After::Between(note) => {
                     warnings += 1;
-                    spawns += 1;
-                    now = Incarnation::fresh();
+                    fresh(&mut spawns, &mut now);
                     if !w.warnings().last().is_some_and(|n| n.contains(&note)) {
                         return Err(format!("step {i}: warnings {:?} lack {note:?}", w.warnings()));
                     }
                 },
-                After::Dying(_) if w.warnings().len() == warnings + 1 => {
-                    // Seen dead (or its stdout closed) before the request: replaced.
-                    warnings += 1;
-                    spawns += 1;
-                    now = Incarnation::fresh();
-                },
                 After::Dying(signal) => {
-                    // It died after the request was written: that is a crash on this
-                    // request, with the stderr so far. The runner re-runs such an input on
-                    // a fresh worker, and so does this test: the step goes back on the
-                    // queue.
-                    let expected = Expect::Crashed(signal_exit(signal));
-                    check_step(i, &result, &expected, id, &now, tail, dir.path())?;
-                    failed = true;
-                    now = Incarnation::fresh();
-                    queue.push(step);
-                    continue;
-                },
-                After::Nothing if failed => {
-                    spawns += 1;
-                    now = Incarnation::fresh();
+                    // Either seen dead before the request (a note, and the request went to a
+                    // fresh worker), or it died with the request in flight: then the request
+                    // went again to a fresh worker, under the next id, and a note says so if
+                    // it succeeded there. Never blamed on this step either way.
+                    fresh(&mut spawns, &mut now);
+                    let death = signal_exit(signal).to_string();
+                    if w.warnings().len() == warnings + 1 {
+                        warnings += 1;
+                        let note = w.warnings().last().unwrap();
+                        if note.contains("in flight") {
+                            id += 1;
+                        }
+                        if !note.contains(&death) && !note.contains("closed its stdout") {
+                            return Err(format!("step {i}: note {note:?} lacks {death:?}"));
+                        }
+                    } else {
+                        // In flight, and the step failed on the fresh worker too.
+                        id += 1;
+                    }
                 },
                 After::Nothing => {},
             }
-            failed = false;
+            let limit = if now.served == 0 { TIMEOUT + STARTUP } else { TIMEOUT };
+            let expected = expect(step, id, limit, &env_keys);
+            if matches!(expected, Expect::Crashed(_)) && now.served > 0 {
+                // A crash on a worker that had answered before is retried once on a fresh
+                // worker, under the next id, and blamed only when it crashes there too.
+                id += 1;
+                fresh(&mut spawns, &mut now);
+            }
             if w.stats().spawns != spawns {
                 return Err(format!("step {i}: {} spawns, expected {spawns}", w.stats().spawns));
             }
             if w.warnings().len() != warnings {
                 return Err(format!("step {i}: warnings {:?}, expected {warnings}", w.warnings()));
             }
-            let limit = if now.served == 0 { TIMEOUT + STARTUP } else { TIMEOUT };
             now.stderr.extend_from_slice(&step.stderr);
-            let expected = expect(&step, id, limit, &env_keys);
             check_step(i, &result, &expected, id, &now, tail, dir.path())?;
             if result.is_err() {
                 failed = true;
@@ -583,13 +609,18 @@ mod contract {
                 check_message(f).map_err(|why| format!("step {i}: {why}"))?;
             },
         }
-        // The grandchild of a failed worker is gone.
-        let record = dir.join(format!("gc-{id}"));
-        if let Ok(text) = fs::read_to_string(&record) {
+        // Every grandchild of a failed worker (the retried request's too) is gone.
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("gc-") || name.ends_with(".tmp") {
+                continue;
+            }
+            let text = fs::read_to_string(entry.path()).unwrap();
             let mut parts = text.split_whitespace().map(|p| p.parse::<u64>().unwrap());
             let (pid, start) = (parts.next().unwrap(), parts.next().unwrap());
             wait_until_gone(pid as u32, start)
-                .map_err(|why| format!("step {i}: grandchild {why}"))?;
+                .map_err(|why| format!("step {i}: grandchild {name} {why}"))?;
+            fs::remove_file(entry.path()).unwrap();
         }
         Ok(())
     }
@@ -647,7 +678,7 @@ mod contract {
             match proc_stat(pid) {
                 None => return Ok(()),
                 Some((_, s)) if s != start => return Ok(()),
-                Some(('Z', _)) => return Ok(()),
+                Some(('Z' | 'X' | 'x', _)) => return Ok(()),
                 Some(_) => std::thread::sleep(Duration::from_millis(2)),
             }
         }
@@ -699,7 +730,10 @@ mod contract {
                             .spawn()
                             .unwrap();
                         std::mem::forget(grandchild);
-                        let deadline = Instant::now() + Duration::from_secs(5);
+                        // Within half the call's limit, so a slow start does not turn
+                        // the next action's result into a timeout.
+                        let half = request["deadline_ms"].as_u64().unwrap() / 2;
+                        let deadline = Instant::now() + Duration::from_millis(half);
                         while !record.exists() && Instant::now() < deadline {
                             std::thread::sleep(Duration::from_millis(1));
                         }
@@ -711,7 +745,7 @@ mod contract {
                         ignore_eof = true;
                         out.write_all(reply(json!(v)).as_bytes()).unwrap();
                     },
-                    Action::Text => out.write_all(reply(json!("text")).as_bytes()).unwrap(),
+                    Action::Text => out.write_all(reply(json!(NASTY)).as_bytes()).unwrap(),
                     Action::Echo => {
                         out.write_all(reply(request["input"].clone()).as_bytes()).unwrap();
                     },
@@ -927,6 +961,7 @@ mod contract {
     /// default keeps it.
     fn restarts(_seed: u64) {
         let dir = tempfile::tempdir().unwrap();
+        let echo = Step { stderr: Vec::new(), action: Action::Echo, wait: false };
         for (restart, calls, spawns) in [
             (Restart::AfterWorkerFailure, 7, 1),
             (Restart::EveryN(3), 7, 3),
@@ -934,14 +969,28 @@ mod contract {
         ] {
             let mut w = Worker::spawn(spec(dir.path()).restart(restart)).unwrap();
             for n in 0..calls {
-                let step = Step { stderr: Vec::new(), action: Action::Echo, wait: false };
-                let got: Value = w.call(&step).unwrap();
-                assert_eq!(got, serde_json::to_value(&step).unwrap(), "{restart:?} call {n}");
+                let got: Value = w.call(&echo).unwrap();
+                assert_eq!(got, serde_json::to_value(&echo).unwrap(), "{restart:?} call {n}");
             }
             assert_eq!(w.stats().spawns, spawns, "{restart:?}");
+            // Every replacement was a clean exit on EOF: nothing noted.
+            assert!(w.warnings().is_empty(), "{restart:?}: {:?}", w.warnings());
             assert_eq!(w.stop(), Some(Stopped { exit: Exit::Code(0), killed: false }));
             assert_eq!(w.stop(), None);
         }
+        // A replacement that is not clean is noted: a worker that keeps running after its
+        // stdin closes, and one that died after its reply.
+        let mut w = Worker::spawn(spec(dir.path()).restart(Restart::EveryCase)).unwrap();
+        let ignore = Step { stderr: Vec::new(), action: Action::IgnoreEof(1), wait: false };
+        let _: Value = w.call(&ignore).unwrap();
+        let _: Value = w.call(&echo).unwrap();
+        assert!(w.warnings().len() == 1 && w.warnings()[0].contains("was killed"), "{:?}", w.warnings());
+        let crash = Step { stderr: Vec::new(), action: Action::ReplyThenCrash(1, libc::SIGSEGV), wait: false };
+        let _: Value = w.call(&crash).unwrap();
+        wait_until_dead(w.pid().unwrap()).unwrap();
+        let _: Value = w.call(&echo).unwrap();
+        assert!(w.warnings().len() == 2 && w.warnings()[1].contains("SIGSEGV"), "{:?}", w.warnings());
+        drop(w);
         // A stopped worker starts again at the next call.
         let mut w = Worker::spawn(spec(dir.path())).unwrap();
         w.recycle();
@@ -952,6 +1001,62 @@ mod contract {
         drop(w);
         let left: Vec<_> = fs::read_dir(dir.path().join("workers")).unwrap().collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A worker that dies right after replying to one input gives the same verdict whether
+    /// the property is fast (the death lands with the next request in flight) or slow (it
+    /// lands between requests): no other input is blamed, and the death is noted.
+    fn death_after_reply(seed: u64) {
+        let dir = tempfile::tempdir().unwrap();
+        for slow in [false, true] {
+            for run in 0..8u64 {
+                let mut w = Worker::spawn(spec(dir.path())).unwrap();
+                let config = Config::default().seed(seed ^ run).tests(40).no_regressions();
+                let warnings = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+                let seen = warnings.clone();
+                let report = check(&config, gens::int(0i64..=9), move |x| {
+                    let action =
+                        if x == 7 { Action::ReplyThenCrash(x, libc::SIGSEGV) } else { Action::Reply(x) };
+                    let step = Step { stderr: Vec::new(), action, wait: false };
+                    let got: i64 = w.call(&step).unwrap_or_else(|f| f.fail());
+                    if slow {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    *seen.lock().unwrap() = w.warnings().len();
+                    got == x
+                });
+                assert!(report.failure.is_none(), "slow {slow}, run {run}: {report}");
+                assert!(*warnings.lock().unwrap() >= 1, "slow {slow}, run {run}: no death noted");
+            }
+        }
+    }
+
+    /// A relative program run from a relative working directory starts.
+    fn relative_paths(_seed: u64) {
+        // From inside a scratch directory (this process is single-threaded here).
+        let home = std::env::current_dir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(scratch.path()).unwrap();
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let name = dir.path().file_name().unwrap().to_owned();
+        let script = PathBuf::from(&name).join("w.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\nread line; id=${line#'{\"id\":'}; id=${id%%,*}; printf '{\"id\":%s,\"output\":1}\\n' \"$id\"\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        let spec = WorkerSpec::new("./w.sh").cwd(&name).state_dir(Some(PathBuf::from(&name).join("workers")));
+        let mut w = Worker::spawn(spec).unwrap_or_else(|f| panic!("{f}"));
+        let got: i64 = w.call(&0).unwrap_or_else(|f| panic!("{f}"));
+        // The records stay where they were put, though the working directory changes.
+        std::env::set_current_dir(&home).unwrap();
+        drop(w);
+        assert_eq!(got, 1);
+        let records = scratch.path().join(&name).join("workers");
+        assert_eq!(fs::read_dir(records).unwrap().count(), 0, "the record is removed");
     }
 
     /// The seed a worker receives is `seed_of` the input, and does not depend on a

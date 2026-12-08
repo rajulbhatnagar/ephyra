@@ -122,6 +122,15 @@ pub(super) fn sigpipe_is_default() -> bool {
     r == 0 && current.sa_sigaction == libc::SIG_DFL
 }
 
+/// Whether the kernel reaps this process's children by itself (`SIGCHLD` ignored, or
+/// `SA_NOCLDWAIT`): then a worker's exit status is lost, and its pid is not held for the
+/// group kill.
+pub(super) fn children_reaped_automatically() -> bool {
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut current) };
+    r == 0 && (current.sa_sigaction == libc::SIG_IGN || current.sa_flags & libc::SA_NOCLDWAIT != 0)
+}
+
 /// Have the child die with `SIGKILL` when the thread that spawns it exits (Linux's
 /// parent-death signal), and refuse to start if that thread's process is already gone.
 pub(super) fn die_with_parent(command: &mut Command) {

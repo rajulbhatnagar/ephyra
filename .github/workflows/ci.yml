@@ -86,7 +86,7 @@ jobs:
       - run: cargo test -p ephyra --no-default-features --features derive
       # The worker driver (Linux): its contract re-executes the test binary as
       # the scripted worker, and the report snapshots use /bin/sh.
-      - run: cargo test -p ephyra --features worker
+      - run: cargo test -p ephyra --features worker --lib --test worker_contract --test reports --test replay_contract
 
   coverage:
     name: Coverage feature (instrumented and not)

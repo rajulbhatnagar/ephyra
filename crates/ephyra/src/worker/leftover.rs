@@ -12,7 +12,11 @@
 
 use std::{
     fs,
-    io::Read,
+    io::{
+        Read,
+        Write,
+    },
+    os::unix::fs::OpenOptionsExt,
     path::{
         Path,
         PathBuf,
@@ -40,39 +44,74 @@ struct Record {
     parent_start: u64,
 }
 
-/// The start time of `pid` in clock ticks since boot, and whether it is a zombie:
-/// fields 22 and 3 of `/proc/<pid>/stat`. `None` once the process is gone.
+/// The start time of `pid` in clock ticks since boot, and whether it has exited: fields
+/// 22 and 3 of `/proc/<pid>/stat`, where a zombie is `Z` and a process being reaped `X`
+/// (or `x`). `None` once the process is gone.
 pub(super) fn start_time(pid: u32) -> Option<(u64, bool)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name, field 2, is in parentheses and may hold anything.
     let rest = &stat[stat.rfind(')')? + 1..];
     let mut fields = rest.split_ascii_whitespace();
-    let zombie = fields.next()? == "Z";
+    let exited = matches!(fields.next()?, "Z" | "X" | "x");
     let start = fields.nth(18)?.parse().ok()?;
-    Some((start, zombie))
+    Some((start, exited))
 }
 
-/// Whether `pid` is a live (not zombie) process that started at `start`.
+/// Whether `pid` is a live (not exited) process that started at `start`.
 fn alive(pid: u32, start: u64) -> bool {
     start_time(pid) == Some((start, false))
 }
 
+/// Whether `dir` is a directory itself, not a symlink to one, and so is every component
+/// of it when it is given relative to the working directory: records are never written
+/// through a link someone planted.
+fn real_dir(dir: &Path, relative_to: Option<&Path>) -> bool {
+    let is_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+    if let Some(base) = relative_to.and_then(|base| dir.strip_prefix(base).ok()) {
+        let mut at = relative_to.unwrap().to_path_buf();
+        for part in base.components() {
+            at.push(part);
+            if !is_dir(&at) {
+                return false;
+            }
+        }
+    }
+    is_dir(dir)
+}
+
 /// Write the record of worker `pid`; its path, if that worked. A worker without a record
-/// is still torn down; only the leftover report misses it.
+/// is still torn down; only the leftover report misses it. The file is created anew,
+/// never opened through a symlink or onto a FIFO.
 pub(super) fn record(dir: &Path, pid: u32) -> Option<PathBuf> {
     let (start, _) = start_time(pid)?;
     let me = std::process::id();
     let (parent_start, _) = start_time(me)?;
     let record = Record { pid, start, parent: me, parent_start };
     fs::create_dir_all(dir).ok()?;
+    if !real_dir(dir, std::env::current_dir().ok().as_deref()) {
+        return None;
+    }
     let path = dir.join(pid.to_string());
-    fs::write(&path, serde_json::to_vec(&record).ok()?).ok()?;
+    let create = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+    };
+    // A record left under this pid (a reused one) is replaced; whatever it is, only its
+    // name is removed.
+    let mut file = create().or_else(|_| fs::remove_file(&path).and_then(|()| create())).ok()?;
+    file.write_all(&serde_json::to_vec(&record).ok()?).ok()?;
     Some(path)
 }
 
 /// Report the leftovers recorded in `dir`, and delete the records of workers that are
 /// gone. Only files named by a number are looked at, and at most 4 KiB of each is read.
 pub(super) fn scan(dir: &Path) -> Vec<Leftover> {
+    if !real_dir(dir, std::env::current_dir().ok().as_deref()) {
+        return Vec::new();
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -82,9 +121,17 @@ pub(super) fn scan(dir: &Path) -> Vec<Leftover> {
         let Some(pgid) = path.file_name().and_then(|n| n.to_str()?.parse::<u32>().ok()) else {
             continue;
         };
-        let Ok(file) = fs::File::open(&path) else {
+        // Not through a symlink, not blocking on a FIFO, and only a regular file.
+        let opened = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path);
+        let Ok(file) = opened else {
             continue;
         };
+        if !file.metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
         let mut bytes = Vec::new();
         if file.take(4096).read_to_end(&mut bytes).is_err() {
             continue;
@@ -113,8 +160,8 @@ mod tests {
     fn records_of_live_parents_stay_and_of_dead_workers_go() {
         let dir = tempfile::tempdir().unwrap();
         let me = std::process::id();
-        let (start, zombie) = start_time(me).unwrap();
-        assert!(!zombie);
+        let (start, exited) = start_time(me).unwrap();
+        assert!(!exited);
         let write = |name: &str, record: &Record| {
             fs::write(dir.path().join(name), serde_json::to_vec(record).unwrap()).unwrap();
         };
@@ -138,5 +185,31 @@ mod tests {
         write("1", &ours);
         fs::write(dir.path().join("2"), b"not json").unwrap();
         assert!(scan(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn records_are_not_written_or_read_through_links_or_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let records = dir.path().join("records");
+        fs::create_dir(&records).unwrap();
+        // A planted link under the next pid's name: replaced by a record, the victim kept.
+        std::os::unix::fs::symlink(&victim, records.join(me.to_string())).unwrap();
+        let path = record(&records, me).expect("a record");
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        // A FIFO under a pid's name does not block the scan.
+        let fifo = records.join("1");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|s| s.success()) {
+            assert!(scan(&records).is_empty());
+        }
+        // A state directory that is a link is not used.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&records, &link).unwrap();
+        assert!(record(&link, me).is_none());
+        assert!(scan(&link).is_empty());
     }
 }

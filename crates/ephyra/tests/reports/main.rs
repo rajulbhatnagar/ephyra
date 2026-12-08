@@ -390,7 +390,7 @@ mod worker_reports {
     fn sh(script: &str) -> Worker {
         let spec = WorkerSpec::new("/bin/sh")
             .args(["-c", script])
-            .timeout(Duration::from_millis(300))
+            .timeout(Duration::from_secs(1))
             .startup_timeout(Duration::ZERO)
             .state_dir(None);
         Worker::spawn(spec).expect("/bin/sh starts")
