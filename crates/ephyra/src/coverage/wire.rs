@@ -186,6 +186,8 @@ struct State {
     last_at: Option<(String, u32)>,
     /// Problems since the run started, for the report.
     notes: Vec<String>,
+    /// Problems that hold for every run (what a translated table left out).
+    standing: Vec<String>,
     /// The table refused something during this run, and that was noted.
     full_noted: bool,
     /// The next request should go to a fresh worker process.
@@ -214,6 +216,7 @@ impl WireCoverage {
             at: None,
             last_at: None,
             notes: Vec::new(),
+            standing: Vec::new(),
             full_noted: false,
             recycle: false,
         };
@@ -244,6 +247,28 @@ impl WireCoverage {
     pub fn failed(&self, why: &str) {
         let mut state = self.lock();
         state.missing.get_or_insert_with(|| clean(why, MAX_PATH));
+    }
+
+    /// Apply table additions (and a source description) that are not a reply: what a
+    /// translated source (JaCoCo's) announces to a fresh worker process.
+    #[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn announce(&self, ephyra: &Value) {
+        self.lock().apply(ephyra);
+    }
+
+    /// Note a problem for this run's health, once (at most 32 notes a run).
+    #[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn note(&self, note: String) {
+        let mut state = self.lock();
+        if state.notes.len() < 32 && !state.notes.contains(&note) {
+            state.notes.push(note);
+        }
+    }
+
+    /// Problems that hold for every run, in each run's health.
+    #[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn set_standing_notes(&self, notes: Vec<String>) {
+        self.lock().standing = notes;
     }
 
     /// Install the reader of file contents for the grid.
@@ -550,7 +575,8 @@ impl CoverageSource for WireCoverage {
     }
 
     fn health(&self) -> Vec<String> {
-        self.lock().notes.clone()
+        let state = self.lock();
+        state.standing.iter().chain(&state.notes).cloned().collect()
     }
 }
 
