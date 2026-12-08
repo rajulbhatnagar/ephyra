@@ -55,8 +55,9 @@ pub(super) fn exited(pid: u32) -> io::Result<Option<Exit>> {
     }
 }
 
-/// `SIGKILL` to the process group `pgid`. The caller guarantees that the group's leader,
-/// whose pid is `pgid`, is its own unreaped child, so the number names that group.
+/// `SIGKILL` to the process group `pgid`. The caller guarantees that a process of that
+/// group (the driver: its leader, whose pid is `pgid`) is its own unreaped child, so the
+/// number names that group and no other.
 pub(super) fn kill_group(pgid: u32) {
     // ESRCH (an empty group) is the only expected error, and changes nothing.
     let _ = unsafe { libc::kill(-(pgid as libc::pid_t), libc::SIGKILL) };

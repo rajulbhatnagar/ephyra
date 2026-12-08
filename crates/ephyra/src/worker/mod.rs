@@ -468,10 +468,15 @@ impl Worker {
             .map(|dir| leftover::scan(dir, state_base.as_deref()))
             .unwrap_or_default();
         for left in &leftovers {
+            let who = if left.members.first() == Some(&left.pid) {
+                "is still running"
+            } else {
+                "is gone, but processes it started in its group are not"
+            };
             eprintln!(
                 "ephyra: warning [worker_leftover]: worker {} (recorded in {}) outlived the \
-                 process {} that started it, and its process group still has live processes \
-                 {:?}; they are not signalled",
+                 process {} that started it and {who}: live processes {:?}; they are not \
+                 signalled",
                 left.pid,
                 left.record.display(),
                 left.parent,
@@ -808,7 +813,7 @@ impl Worker {
         }
         if let Some(dir) = spec.state_dir.as_deref() {
             match leftover::record(dir, self.state_base.as_deref(), pid) {
-                Ok(path) => live.record = Some(path),
+                Ok(record) => live.record = Some(record),
                 Err(why) if !self.unrecorded => {
                     self.unrecorded = true;
                     eprintln!(
@@ -943,7 +948,8 @@ struct Live {
     out: Vec<u8>,
     tail: Ring,
     served: u64,
-    record: Option<PathBuf>,
+    /// The worker's record, and its start time.
+    record: Option<(PathBuf, u64)>,
 }
 
 /// What reading a pipe without blocking found.
@@ -1206,10 +1212,24 @@ impl Live {
             );
             return Exit::Unknown;
         };
+        // While the zombie still holds the group id: did anything of its group outlive
+        // SIGKILL (stuck in the kernel)? Then its record stays for the next run's report.
+        let survivors = self.record.as_ref().map_or_else(Vec::new, |(_, start)| {
+            leftover::members(self.pid, *start).into_iter().filter(|&p| p != self.pid).collect()
+        });
         // The reap: the zombie is collected now, and only now can its pid be reused.
         let _ = child.wait();
-        if let Some(record) = self.record.take() {
-            let _ = std::fs::remove_file(record);
+        if let Some((record, _)) = self.record.take() {
+            if survivors.is_empty() {
+                let _ = std::fs::remove_file(record);
+            } else {
+                eprintln!(
+                    "ephyra: warning [worker_unreaped]: processes {survivors:?} of worker {}'s \
+                     group did not exit on SIGKILL; they are left as they are, and recorded in {}",
+                    self.pid,
+                    record.display()
+                );
+            }
         }
         exit
     }
