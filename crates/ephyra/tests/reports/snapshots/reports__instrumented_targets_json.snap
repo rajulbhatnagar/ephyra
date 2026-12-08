@@ -812,7 +812,9 @@ expression: "serde_json::to_string_pretty(&report).expect(\"report serializes\")
         "first_hit_at": 1,
         "function_inputs": 456
       }
-    ]
+    ],
+    "source": "in-process",
+    "has_counts": true
   },
   "profraw": null,
   "coverage_html": null,
