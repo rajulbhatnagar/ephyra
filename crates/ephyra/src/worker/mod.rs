@@ -372,8 +372,10 @@ impl WorkerSpec {
     /// below the root starts with a dot (`.git`, `.env`, `..`; a lone `.` is dropped
     /// first, as paths do), no component is a link (each is opened without following
     /// links), it is a regular file, it is at most 2 MB and it is UTF-8.
-    /// A relative root is resolved against this process's working directory at spawn;
-    /// a relative file name from the worker, against the worker's.
+    /// A relative root is resolved against this process's working directory at spawn,
+    /// and a root matches the worker's file names both as given and with its own links
+    /// resolved; a relative file name from the worker is resolved against the worker's
+    /// working directory.
     pub fn source_roots<P: Into<PathBuf>>(mut self, roots: impl IntoIterator<Item = P>) -> Self {
         self.source_roots.extend(roots.into_iter().map(Into::into));
         self
@@ -561,7 +563,16 @@ impl Worker {
         if self.spec.source_roots.is_empty() {
             return;
         }
-        let roots: Vec<PathBuf> = self.spec.source_roots.iter().map(|r| here.join(r)).collect();
+        // Each root as given and with its links and `..` resolved, whichever way the
+        // worker names its files.
+        let roots: Vec<PathBuf> = self
+            .spec
+            .source_roots
+            .iter()
+            .map(|r| here.join(r))
+            .flat_map(|r| [r.canonicalize().ok(), Some(r)])
+            .flatten()
+            .collect();
         let cwd = self.spec.cwd.clone().unwrap_or_else(|| here.to_path_buf());
         self.coverage.set_reader(Box::new(move |file| read_source(&roots, &cwd, file)));
     }

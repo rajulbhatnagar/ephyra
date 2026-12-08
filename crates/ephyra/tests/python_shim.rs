@@ -188,3 +188,54 @@ fn novelty_only_mode_says_what_it_cannot_do() {
     assert_eq!(a.counters_hit, b.counters_hit, "{text}");
     assert!(text.contains("  worker: 1 spawns, 0 crashes, 0 timeouts\n"), "{text}");
 }
+
+/// What the worker prints before `serve` goes to stderr, not into the protocol; an
+/// output JSON cannot carry (NaN) is an exception output; a package target is named
+/// with `::` all the way down, given as a relative path or as a module.
+#[test]
+fn the_shim_keeps_its_protocol_and_names() {
+    if !python_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    setup(dir);
+    std::fs::create_dir_all(dir.join("app/sub")).unwrap();
+    std::fs::write(dir.join("app/__init__.py"), "").unwrap();
+    std::fs::write(dir.join("app/sub/__init__.py"), "").unwrap();
+    std::fs::write(dir.join("app/sub/deep.py"), "def g(x):\n    return float('nan') if x else x\n")
+        .unwrap();
+    for (name, targets) in [("w_module.py", "[app]"), ("w_path.py", "['app']")] {
+        std::fs::write(
+            dir.join(name),
+            format!(
+                "import os, sys\nsys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))\n\
+                 print('import-time noise')\nimport ephyra_worker, app, app.sub.deep\n\
+                 ephyra_worker.serve(app.sub.deep.g, targets={targets})\n"
+            ),
+        )
+        .unwrap();
+        let spec =
+            WorkerSpec::new("python3").args([name]).cwd(dir).env(Env::clear()).state_dir(None);
+        let mut worker = Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+        let source = worker.coverage_source();
+        let mut config = Config::default()
+            .seed(1)
+            .tests(20)
+            .no_regressions()
+            .name("python_shim_names")
+            .coverage_source(source);
+        // Matches `app::sub::deep::g` only if the name is `::`-separated.
+        config.coverage.filter = "app::sub".into();
+        let report = check(&config, gens::bool(), move |x| {
+            let out: Value = worker.call(&x).unwrap_or_else(|f| f.fail());
+            assert_eq!(out.get("exception").is_some(), x, "{out}");
+        });
+        let text = report.to_string();
+        assert_eq!(report.status, Status::Passed, "{name}: {text}");
+        let coverage = report.coverage.as_ref().unwrap();
+        assert_eq!(coverage.functions_reached, 1, "{name}: {text}");
+        assert!(coverage.unreached.is_empty(), "{name}: {text}");
+        assert!(text.contains("  coverage: 1 of 1 functions"), "{name}: {text}");
+    }
+}

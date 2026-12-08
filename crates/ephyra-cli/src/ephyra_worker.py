@@ -22,8 +22,8 @@ CO_OPTIMIZED = 0x0001
 
 def serve(handle, targets=()):
     proto = os.fdopen(os.dup(1), "w", encoding="utf-8")  # the protocol keeps fd 1
-    sys.stdout.flush()
-    os.dup2(2, 1)  # print() and stray writes go to stderr
+    os.dup2(2, 1)  # print() and stray writes go to stderr,
+    sys.stdout.flush()  # what was printed before serve() too
     mode = os.environ.get("EPHYRA_SHIM_COVERAGE", "cases")
     mon = getattr(sys, "monitoring", None)
     if mon is None and mode != "off":
@@ -55,10 +55,10 @@ def serve(handle, targets=()):
         if cov:
             reply.setdefault("ephyra", {})["cov"] = cov.report(list(cov.hits))
         try:
-            line = json.dumps(reply)
+            line = json.dumps(reply, allow_nan=False)  # NaN is not JSON
         except (TypeError, ValueError) as e:
             reply["output"] = {"exception": type(e).__name__, "message": f"output is not JSON: {e}"}
-            line = json.dumps(reply)
+            line = json.dumps(reply, allow_nan=False)
         proto.write(line + "\n")
         proto.flush()
 
@@ -69,19 +69,22 @@ class _Coverage:
         self.files, self.dirs, self.names = set(), [], {}  # names: file -> module name
         own = os.path.abspath(__file__)
         for t in targets:
-            path = getattr(t, "__file__", None) or str(t)
             if hasattr(t, "__path__"):  # a package: every file below it
-                for base in t.__path__:
-                    self.dirs.append((os.path.join(base, ""), t.__name__))
-                    for d, _, fs in os.walk(base):
-                        for f in sorted(fs):
-                            if f.endswith(".py"):
-                                self.files.add(os.path.join(d, f))
-            elif os.path.isdir(path):
-                self.dirs.append((os.path.join(path, ""), os.path.basename(path)))
+                bases = [(os.path.abspath(b), t.__name__) for b in t.__path__]
             else:
-                self.files.add(path)
-                self.names[path] = getattr(t, "__name__", os.path.basename(path)[:-3])
+                path = os.path.abspath(getattr(t, "__file__", None) or str(t))
+                if os.path.isdir(path):  # a directory: every file below it
+                    bases = [(path, os.path.basename(path))]
+                else:
+                    bases = []
+                    self.files.add(path)
+                    self.names[path] = getattr(t, "__name__", os.path.splitext(os.path.basename(path))[0])
+            for base, name in bases:
+                self.dirs.append((os.path.join(base, ""), name))
+                for d, _, fs in os.walk(base):
+                    self.files.update(os.path.join(d, f) for f in fs if f.endswith(".py"))
+        self.names = {f: n.replace(".", "::") for f, n in self.names.items()}
+        self.dirs = [(d, n.replace(".", "::")) for d, n in self.dirs]
         self.files.discard(own)
         self.file_ids, self.ids, self.code_ids, self.next = {}, {}, {}, 0
         self.new_files, self.queue, self.table = [], [], []
@@ -111,7 +114,8 @@ class _Coverage:
         return f in self.files or any(f.startswith(d) for d, _ in self.dirs)
 
     def announce(self, c):
-        key = (c.co_filename, c.co_qualname, c.co_firstlineno)
+        f = os.path.abspath(c.co_filename)  # the same whichever way it was imported
+        key = (f, c.co_qualname, c.co_firstlineno)
         if key not in self.ids:
             if not c.co_flags & CO_OPTIMIZED:
                 self.ids[key] = {}
@@ -122,7 +126,6 @@ class _Coverage:
             if not lines:
                 self.ids[key] = {}
                 return {}
-            f = c.co_filename
             if f not in self.file_ids:
                 self.file_ids[f] = len(self.file_ids)
                 self.new_files.append(f)
@@ -135,7 +138,8 @@ class _Coverage:
     def on_line(self, code, line):
         ids = self.code_ids.get(code)
         if ids is None:
-            ids = self.code_ids[code] = self.announce(code) if self.covered(code.co_filename) else {}
+            covered = self.covered(os.path.abspath(code.co_filename))
+            ids = self.code_ids[code] = self.announce(code) if covered else {}
         i = ids.get(line)
         if i is not None:
             self.hits.add(i)
@@ -156,7 +160,8 @@ class _Coverage:
     def innermost(self, tb):
         at = None
         while tb is not None:
-            if self.covered(tb.tb_frame.f_code.co_filename):
-                at = {"file": tb.tb_frame.f_code.co_filename, "line": tb.tb_lineno}
+            f = os.path.abspath(tb.tb_frame.f_code.co_filename)
+            if self.covered(f):
+                at = {"file": f, "line": tb.tb_lineno}
             tb = tb.tb_next
         return at
