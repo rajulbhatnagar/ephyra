@@ -430,8 +430,9 @@ mod cover {
         Ok(())
     }
 
-    /// Take the coverage since the last take, and map it: the `ephyra` key of a
-    /// reply in the wire format, with what ran when `hits`, else only the table.
+    /// Take the coverage since the last take, and map it: when `hits`, the `ephyra`
+    /// key of a reply in the wire format, with the table added since the last one and
+    /// what ran; else nothing, the table waiting for the next.
     pub(super) fn take(live: &mut Live, limit: Duration, hits: bool) -> Result<Value, Fault> {
         let taken: Taken = call(live, "Profiler.takePreciseCoverage", json!({}), limit)?;
         let Some(mut tracker) = live.node.coverage.take() else {
@@ -457,6 +458,11 @@ mod cover {
             } else if tracker.scripts.len() < MAX_SCRIPTS {
                 tracker.scripts.insert(script.id, None);
             }
+        }
+        if !hits {
+            // The table waits for the next reply.
+            live.node.coverage = Some(tracker);
+            return Ok(Value::Null);
         }
         let mut cov = serde_json::Map::new();
         if !tracker.described {
@@ -515,6 +521,132 @@ mod cover {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// s4b's target, verbatim: the spike's line sets are the reference.
+        const TARGET: &str = "\
+// Code under test (a separate module, as a real target would be).
+exports.classify = function (x) {
+  if (x.length === 0) return 'empty';
+  if (/^\\d+$/.test(x)) {
+    return x.length > 3 ? 'bignum' : 'num';
+  }
+  if (x.includes('@')) {
+    return x.endsWith('.com') ? 'email.com' : 'email';
+  }
+  if (x.startsWith('http')) {
+    try { return 'url:' + new URL(x).protocol; } catch { return 'badurl'; }
+  }
+  const p = x.split('.');
+  if (p.length === 4) {
+    for (const n of p) {
+      if (!/^\\d+$/.test(n)) return 'other';
+      if (Number(n) > 255) return 'bad4';
+    }
+    return 'ip4';
+  }
+  return x.length > 30 ? 'long' : 'other';
+};
+";
+
+        /// The spike's twelve shapes and the lines each ran (s4b-node-v8-lines.log).
+        const SHAPES: &[(&str, &str, &[u32])] = &[
+            ("http://x/y", "url:http:", &[3, 4, 7, 10, 11]),
+            ("12345", "bignum", &[3, 4, 5]),
+            ("http://bad u", "badurl", &[3, 4, 7, 10, 11]),
+            ("x", "other", &[3, 4, 7, 10, 13, 14, 21]),
+            ("", "empty", &[3]),
+            ("12", "num", &[3, 4, 5]),
+            ("300.1.1.1", "bad4", &[3, 4, 7, 10, 13, 14, 15, 16, 17]),
+            ("a.b.c.d", "other", &[3, 4, 7, 10, 13, 14, 15, 16]),
+            ("a@b", "email", &[3, 4, 7, 8]),
+            ("a@b.com", "email.com", &[3, 4, 7, 8]),
+            ("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", "long", &[3, 4, 7, 10, 13, 14, 21]),
+            ("1.2.3.4", "ip4", &[3, 4, 7, 10, 13, 14, 15, 16, 17, 19]),
+        ];
+
+        fn node_ready() -> bool {
+            let ok = std::process::Command::new("node")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !ok {
+                eprintln!("skipping the Node worker test: no node on PATH");
+            }
+            ok
+        }
+
+        /// `(file name, line)` of each counter a delta hit, by the model.
+        fn lines_hit(
+            model: &crate::coverage::Model,
+            delta: &crate::coverage::Delta,
+        ) -> std::collections::BTreeSet<(String, u32)> {
+            let map = model.map().expect("a line table has a map");
+            let mut out = std::collections::BTreeSet::new();
+            for (index, function) in model.functions().iter().enumerate() {
+                let regions = &model.mapped(index).expect("regions").regions;
+                for (i, counter) in function.counters.clone().enumerate() {
+                    if delta.touches(counter) {
+                        let file = &map.files()[regions[i].file];
+                        let name = Path::new(file).file_name().unwrap().to_string_lossy();
+                        out.insert((name.into_owned(), regions[i].start_line));
+                    }
+                }
+            }
+            out
+        }
+
+        /// Under a real `node`: each input's lines are exactly what s4b measured, every
+        /// repeat the same, and nothing the module's body ran is any input's.
+        #[test]
+        fn a_node_worker_reports_each_requests_lines() {
+            use crate::coverage::{
+                CaseCoverage,
+                CoverageSource,
+            };
+            if !node_ready() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("target.js"), TARGET).unwrap();
+            std::fs::write(
+                dir.path().join("harness.js"),
+                "const t = require('./target.js');\nconsole.log('loaded');\nmodule.exports = (x) => {\n  return t.classify(x);\n};\n",
+            )
+            .unwrap();
+            let spec =
+                crate::worker::WorkerSpec::node("harness.js").cwd(dir.path()).state_dir(None);
+            let mut worker = crate::worker::Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+            let source = std::sync::Arc::clone(&worker.coverage);
+            source.start_run();
+            for round in 0..3 {
+                for &(input, output, lines) in SHAPES {
+                    assert!(source.begin_case().is_empty(), "nothing between inputs");
+                    let got: String = worker.call(&input).unwrap_or_else(|f| f.fail());
+                    assert_eq!(got, output, "{input:?}");
+                    let delta = match source.end_case() {
+                        CaseCoverage::Hits(delta) => delta,
+                        CaseCoverage::Missing(why) => {
+                            panic!("missing coverage for {input:?}: {why}")
+                        },
+                    };
+                    let hit = lines_hit(&source.model(), &delta);
+                    let target: Vec<u32> =
+                        hit.iter().filter(|(f, _)| f == "target.js").map(|&(_, l)| l).collect();
+                    assert_eq!(target, lines, "{input:?} in round {round}");
+                    // The harness's function ran, line 4; its body (lines 1 to 3, the
+                    // function starting after line 3's first character) ran at load,
+                    // which is no input's.
+                    let harness: Vec<u32> =
+                        hit.iter().filter(|(f, _)| f == "harness.js").map(|&(_, l)| l).collect();
+                    assert_eq!(harness, [4], "{input:?}");
+                }
+            }
+            assert_eq!(source.info().name, "node (block counts)");
+            assert!(source.info().has_counts);
+            assert!(source.health().is_empty(), "{:?}", source.health());
+            assert_eq!(worker.stats().spawns, 1);
+            assert!(worker.warnings().is_empty(), "{:?}", worker.warnings());
+        }
 
         #[test]
         fn scripts_are_named_by_their_file() {
