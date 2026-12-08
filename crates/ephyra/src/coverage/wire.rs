@@ -49,10 +49,10 @@
 //! coverage of every later input of that worker process missing, since its numbering
 //! can no longer be followed. Counts saturate; without `counts`, a counter is hit at
 //! most once per input. The table stops growing at [`WireLimits`] (by default a
-//! million counters and 100 000 files), with a warning; hits on what it refused are
-//! dropped. One worker process may number at most twice those limits (what the table
+//! million counters, 100 000 files and 64 MiB of function names), with a warning;
+//! hits on what it refused are dropped. One worker process may number at most twice those limits (what the table
 //! refused and what it sent twice count too), and no function may span more than
-//! 65 536 lines: past that its numbering is lost. File contents reach the grid only through a
+//! 65 536 lines or name a line twice: past that its numbering is lost. File contents reach the grid only through a
 //! reader the worker installs (see `WorkerSpec::source_roots`).
 
 use std::{
@@ -89,6 +89,8 @@ const MAX_PATH: usize = 4096;
 const MAX_NAME: usize = 1024;
 /// The longest source name a worker may send, in bytes.
 const MAX_SOURCE_NAME: usize = 64;
+/// The most bytes of function names the table holds.
+const MAX_NAME_BYTES: usize = 64 << 20;
 /// The most lines one function may span, first to last: the grid shows each.
 const MAX_SPAN: u32 = 1 << 16;
 
@@ -118,7 +120,8 @@ impl WireLimits {
 type Reader = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// The functions of a table by (file, name): their lines and counters.
-type Interned = HashMap<(String, String), Vec<(Vec<u32>, Range<usize>)>>;
+/// (file id, name, lines) to the table's counters for that function.
+type Interned = HashMap<(usize, String, Vec<u32>), Range<usize>>;
 
 /// A coverage source fed with the `ephyra` key of a worker's replies (the format is in
 /// the [module documentation](self)). `ephyra::worker` feeds one for every worker;
@@ -148,8 +151,9 @@ impl Default for WireCoverage {
 /// What the current worker process sent: its numbering.
 #[derive(Default)]
 struct Process {
-    /// Its file ids, to the file name (escaped), or `None` when the table refused it.
-    files: Vec<Option<String>>,
+    /// Its file ids, to the source's (an index in `State::file_names`), or `None`
+    /// when the table refused the file.
+    files: Vec<Option<usize>>,
     /// Its counters, to the table's, or `None` when the table refused them.
     counters: Vec<Option<usize>>,
     /// Why its numbering can no longer be followed.
@@ -161,11 +165,14 @@ struct Process {
 struct State {
     limits: WireLimits,
     table: LineTable,
-    /// (file, name) to the functions of the table with that key: their lines and
-    /// counters.
+    /// The functions of the table, to their counters.
     interned: Interned,
-    /// The files the table took (it may not have functions of them yet).
-    files: std::collections::HashSet<String>,
+    /// The files the table took (it may not have functions of them yet), to their
+    /// ids, and their names (escaped) by id.
+    files: HashMap<String, usize>,
+    file_names: Vec<String>,
+    /// Bytes of the function names in the table.
+    name_bytes: usize,
     process: Process,
     info: SourceInfo,
     /// Hits since the last input began or ended, by table counter.
@@ -196,7 +203,9 @@ impl WireCoverage {
             limits,
             table: LineTable::new(),
             interned: HashMap::new(),
-            files: std::collections::HashSet::new(),
+            files: HashMap::new(),
+            file_names: Vec::new(),
+            name_bytes: 0,
             process: Process::default(),
             info: SourceInfo::new("wire (lines)"),
             pending: BTreeMap::new(),
@@ -327,13 +336,20 @@ impl State {
                     return Err(format!("more than {most} files from one worker"));
                 }
                 let file = clean(file, MAX_PATH);
-                let room = self.files.contains(&file) || self.files.len() < self.limits.files;
-                if room {
-                    self.files.insert(file.clone());
-                } else {
-                    self.note_full();
-                }
-                self.process.files.push(room.then_some(file));
+                let id = match self.files.get(&file) {
+                    Some(&id) => Some(id),
+                    None if self.files.len() < self.limits.files => {
+                        let id = self.file_names.len();
+                        self.files.insert(file.clone(), id);
+                        self.file_names.push(file);
+                        Some(id)
+                    },
+                    None => {
+                        self.note_full();
+                        None
+                    },
+                };
+                self.process.files.push(id);
             }
         }
         let Some(table) = table else {
@@ -349,8 +365,8 @@ impl State {
             let file = file
                 .as_u64()
                 .and_then(|f| self.process.files.get(usize::try_from(f).ok()?))
-                .ok_or("a table entry naming a file it did not send")?
-                .clone();
+                .copied()
+                .ok_or("a table entry naming a file it did not send")?;
             let name = name.as_str().ok_or("a function name that is not a string")?;
             if name.len() > MAX_NAME {
                 return Err(format!("a function name longer than {MAX_NAME} bytes"));
@@ -368,36 +384,41 @@ impl State {
             if last - first >= MAX_SPAN {
                 return Err(format!("a function spanning more than {MAX_SPAN} lines"));
             }
+            let mut distinct = lines.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if distinct.len() != lines.len() {
+                return Err("a function with a line twice".to_string());
+            }
             let most = self.limits.counters.saturating_mul(2);
             if self.process.counters.len().saturating_add(lines.len()) > most {
                 return Err(format!("more than {most} counters from one worker"));
             }
-            let counters = match file {
-                Some(file) => self.intern(file, clean(name, MAX_NAME), lines.clone()),
-                None => None,
-            };
-            match counters {
+            let n = lines.len();
+            match file.and_then(|file| self.intern(file, clean(name, MAX_NAME), lines)) {
                 Some(counters) => self.process.counters.extend(counters.map(Some)),
-                None => self.process.counters.extend(lines.iter().map(|_| None)),
+                None => self.process.counters.extend(std::iter::repeat_n(None, n)),
             }
         }
         Ok(())
     }
 
     /// The table's counters for a function, added if it is new and fits.
-    fn intern(&mut self, file: String, name: String, lines: Vec<u32>) -> Option<Range<usize>> {
-        let key = (file, name);
-        if let Some(found) = self.interned.get(&key).and_then(|fns| {
-            fns.iter().find(|(l, _)| *l == lines).map(|(_, counters)| counters.clone())
-        }) {
-            return Some(found);
+    fn intern(&mut self, file: usize, name: String, lines: Vec<u32>) -> Option<Range<usize>> {
+        let key = (file, name, lines);
+        if let Some(found) = self.interned.get(&key) {
+            return Some(found.clone());
         }
-        if self.table.counters().saturating_add(lines.len()) > self.limits.counters {
+        let (file, name, lines) = &key;
+        if self.table.counters().saturating_add(lines.len()) > self.limits.counters
+            || self.name_bytes.saturating_add(name.len()) > MAX_NAME_BYTES
+        {
             self.note_full();
             return None;
         }
-        let counters = self.table.add(&key.0, &key.1, &lines);
-        self.interned.entry(key).or_default().push((lines, counters.clone()));
+        self.name_bytes += name.len();
+        let counters = self.table.add(&self.file_names[*file], name, lines);
+        self.interned.insert(key, counters.clone());
         Some(counters)
     }
 

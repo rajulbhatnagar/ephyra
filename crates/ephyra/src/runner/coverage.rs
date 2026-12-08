@@ -139,39 +139,42 @@ impl CoverageState {
     /// Record what an input did: whether it reached new coverage and, when
     /// asked, the source lines it executed. Passing runs and runs failing
     /// like the first failure feed the spectrum; discards and other failures
-    /// do not.
+    /// do not. `signature` is the input's failure as the run names it (what
+    /// the shrinker compares), `None` when it did not fail.
     pub(super) fn end(
         &mut self,
         before: Option<Before>,
         result: &Result<Outcome, PanicInfo>,
+        signature: Option<&Signature>,
         want_lines: bool,
     ) -> Covered {
         let Some(before) = before else {
             return Covered::default();
         };
-        // Before the input's coverage is read, which may be missing: a first
-        // failure whose coverage was lost is still the failure the spectrum
-        // follows.
-        let row = self.row(result);
-        let delta = match before {
+        let (delta, row) = match before {
             Before::InProcess(before) => {
                 let Some(tracker) = self.tracker.as_ref() else {
                     return Covered::default();
                 };
-                in_process::end(before, tracker.window())
+                let delta = in_process::end(before, tracker.window());
+                (delta, self.row(result, signature))
             },
             Before::Source => {
                 let Some(source) = self.source.clone() else {
                     return Covered::default();
                 };
                 let case = source.0.end_case();
+                // Whatever the input's coverage, which may be missing: a first
+                // failure whose coverage was lost is still the failure the
+                // spectrum follows.
+                let row = self.row(result, signature);
                 // A failure like the first moves the prior to where it failed.
                 if row == Some(true) && !self.prior_fixed {
                     self.failed_at = source.0.failure_location();
                 }
                 self.follow_growth();
                 match case {
-                    CaseCoverage::Hits(delta) => delta,
+                    CaseCoverage::Hits(delta) => (delta, row),
                     CaseCoverage::Missing(why) => {
                         self.missing += 1;
                         self.first_missing.get_or_insert(why);
@@ -204,15 +207,19 @@ impl CoverageState {
     /// passed, `Some(true)` when it failed like the first failure (which it
     /// may be: then its signature is kept), `None` otherwise or without a
     /// spectrum.
-    fn row(&mut self, result: &Result<Outcome, PanicInfo>) -> Option<bool> {
+    fn row(
+        &mut self,
+        result: &Result<Outcome, PanicInfo>,
+        signature: Option<&Signature>,
+    ) -> Option<bool> {
         self.spectrum.as_ref()?;
-        let Some(signature) = Signature::of(result) else {
+        let Some(signature) = signature else {
             return matches!(result, Ok(Outcome::Pass)).then_some(false);
         };
         match &self.signature {
-            Some(first) if *first != signature => return None,
+            Some(first) if first != signature => return None,
             Some(_) => {},
-            None => self.signature = Some(signature),
+            None => self.signature = Some(signature.clone()),
         }
         Some(true)
     }
@@ -255,6 +262,7 @@ impl CoverageState {
         &mut self,
         _before: Option<()>,
         _result: &Result<Outcome, PanicInfo>,
+        _signature: Option<&super::exec::Signature>,
         _want_lines: bool,
     ) -> Covered {
         Covered::default()

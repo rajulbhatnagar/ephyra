@@ -112,7 +112,7 @@ impl<P> Exec<P> {
         let (result, mut observed) = evaluate(&mut self.property, value, observing);
         let elapsed = started.elapsed();
         let signature = self.signature(&result, observed.signature.take(), kept.as_ref());
-        let covered = self.coverage.end(before, &result, observing);
+        let covered = self.coverage.end(before, &result, signature.as_ref(), observing);
         if observing {
             let (status, reason) = case_status(&result);
             self.emit(&crate::sink::TestCase {

@@ -1385,6 +1385,40 @@ mod scripted_source {
         }
     }
 
+    /// With failures named (several kept, by message here), a failure named otherwise is not like
+    /// the first even from the same panic site: it neither feeds the spectrum nor
+    /// moves the prior.
+    #[test]
+    fn a_failure_named_otherwise_is_not_like_the_first() {
+        for seed in 0..8 {
+            let source = Scripted::new();
+            let s = Arc::clone(&source);
+            let named = config(&source, seed)
+                .failures(2)
+                .signature(|f| f.message.clone().unwrap_or_default());
+            let report = check(&named, gens::int(0u32..=100), move |x| {
+                if x < 50 {
+                    s.ran(&[1], None, false);
+                    return;
+                }
+                let (line, kind) = if x % 2 == 1 { (6, "odd") } else { (7, "even") };
+                s.ran(&[1, line], Some(line), false);
+                panic!("{kind}");
+            });
+            let first = report.failure.as_ref().unwrap().message.as_deref().unwrap_or("");
+            let (followed, other) = if first.contains("odd") { (6, 7) } else { (7, 6) };
+            let at = |line| suspect_of(&report, line);
+            assert!(
+                at(followed).is_some_and(|s| s.ef > 0 && s.panic_overlap),
+                "seed {seed}: {report}"
+            );
+            assert!(
+                at(other).is_none_or(|s| s.ef == 0 && !s.panic_overlap),
+                "seed {seed}: {report}"
+            );
+        }
+    }
+
     /// When the first failure's coverage is lost, the spectrum still follows that
     /// failure (line 6, odd inputs), not the next one that has coverage.
     #[test]

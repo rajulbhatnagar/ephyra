@@ -67,7 +67,7 @@ class _Coverage:
     def __init__(self, targets, novelty):
         self.novelty, self.hits, self.sent = novelty, set(), False
         self.files, self.dirs, self.names = set(), [], {}  # names: file -> module name
-        own = os.path.abspath(__file__)
+        self.own = own = os.path.abspath(__file__)
         for t in targets:
             if hasattr(t, "__path__"):  # a package: every file below it
                 bases = [(os.path.abspath(b), t.__name__) for b in t.__path__]
@@ -99,6 +99,7 @@ class _Coverage:
                 c = stack.pop()
                 self.queue.append(c)
                 stack.extend(k for k in reversed(c.co_consts) if hasattr(k, "co_lines"))
+        self.queue.reverse()  # popped from the end, in file order
 
     def module(self, f):
         if f not in self.names:
@@ -111,6 +112,9 @@ class _Coverage:
         return self.names[f]
 
     def covered(self, f):
+        # Never the shim itself, wherever it lies, nor code with no file (`<string>`).
+        if f == self.own or os.path.basename(f).startswith("<"):
+            return False
         return f in self.files or any(f.startswith(d) for d, _ in self.dirs)
 
     def announce(self, c):
@@ -148,7 +152,7 @@ class _Coverage:
     def report(self, hits):
         size = 0
         while self.queue and size < BUDGET:
-            c = self.queue.pop(0)
+            c = self.queue.pop()
             size += 16 + len(c.co_qualname) + 8 * len(self.announce(c))
         out = {"files": self.new_files, "t": self.table, "h": [[i, 1] for i in sorted(hits)]}
         if not self.sent:

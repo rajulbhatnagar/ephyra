@@ -205,7 +205,14 @@ fn the_shim_keeps_its_protocol_and_names() {
     std::fs::write(dir.join("app/sub/__init__.py"), "").unwrap();
     std::fs::write(dir.join("app/sub/deep.py"), "def g(x):\n    return float('nan') if x else x\n")
         .unwrap();
-    for (name, targets) in [("w_module.py", "[app]"), ("w_path.py", "['app']")] {
+    // `.` holds the shim too, which never covers itself; its functions are named
+    // below the directory's own name.
+    let cases = [
+        ("w_module.py", "[app]", "app::sub"),
+        ("w_path.py", "['app']", "app::sub"),
+        ("w_dir.py", "['.']", ""),
+    ];
+    for (name, targets, filter) in cases {
         std::fs::write(
             dir.join(name),
             format!(
@@ -226,7 +233,7 @@ fn the_shim_keeps_its_protocol_and_names() {
             .name("python_shim_names")
             .coverage_source(source);
         // Matches `app::sub::deep::g` only if the name is `::`-separated.
-        config.coverage.filter = "app::sub".into();
+        config.coverage.filter = filter.into();
         let report = check(&config, gens::bool(), move |x| {
             let out: Value = worker.call(&x).unwrap_or_else(|f| f.fail());
             assert_eq!(out.get("exception").is_some(), x, "{out}");
@@ -234,8 +241,14 @@ fn the_shim_keeps_its_protocol_and_names() {
         let text = report.to_string();
         assert_eq!(report.status, Status::Passed, "{name}: {text}");
         let coverage = report.coverage.as_ref().unwrap();
-        assert_eq!(coverage.functions_reached, 1, "{name}: {text}");
-        assert!(coverage.unreached.is_empty(), "{name}: {text}");
-        assert!(text.contains("  coverage: 1 of 1 functions"), "{name}: {text}");
+        if filter.is_empty() {
+            // `g`, and `classify` and `never_called` of target_mod.py, unreached.
+            assert_eq!(coverage.functions_reached, 1, "{name}: {text}");
+            assert_eq!(coverage.unreached.len(), 2, "{name}: {text}");
+            assert!(!text.contains("ephyra_worker"), "{name}: {text}");
+        } else {
+            assert!(coverage.unreached.is_empty(), "{name}: {text}");
+            assert!(text.contains("  coverage: 1 of 1 functions"), "{name}: {text}");
+        }
     }
 }
