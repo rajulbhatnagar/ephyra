@@ -649,9 +649,13 @@ where
                     self.report.warn(
                         "coverage_plateau",
                         format!(
-                            "coverage of `{}` last grew at input {} and {missed} {} in the functions it \
+                            "coverage{} last grew at input {} and {missed} {} in the functions it \
                              reaches never hit; the generator may be too narrow",
-                            summary.filter,
+                            if summary.filter.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" of `{}`", summary.filter)
+                            },
                             summary.last_novelty_at,
                             if missed == 1 { "counter was" } else { "counters were" }
                         ),

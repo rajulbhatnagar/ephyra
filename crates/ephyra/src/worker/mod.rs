@@ -541,8 +541,10 @@ impl Worker {
     }
 
     /// An observer for [`Config::observer`](crate::Config::observer), so the report
-    /// says how many workers this one started, and how many requests crashed or timed
-    /// out, during each run. Take it before the property's closure moves the worker.
+    /// says how many worker processes this one started, and how many requests crashed or
+    /// timed out, during each run. A process started before the run (by
+    /// [`Worker::spawn`], say) is not counted: `0 spawns` means the run kept the
+    /// process it found. Take it before the property's closure moves the worker.
     pub fn observer(&self) -> crate::config::Observer {
         let base = Mutex::new(*lock(&self.stats));
         crate::config::Observer::new(Arc::new(StatsObserver {
