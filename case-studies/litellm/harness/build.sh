@@ -42,6 +42,8 @@ ls -1d "$B"/src.[0-9]* | sort | head -n -3 | xargs -r rm -rf
 # 4. worker + environment
 mkdir -p "$B/harness"
 cp "$H/worker.py" "$B/harness/worker.py"
+# ephyra_worker.py beside it: ephyra::worker's protocol and per-case line coverage
+( cd "$H/../../.." && cargo run -q -p ephyra-cli -- worker-shim python --out "$B/harness" --force )
 cat > "$B/env.sh" <<EOF
 export LITELLM_SRC="$B/src"
 export LITELLM_PY="$B/venv/bin/python"

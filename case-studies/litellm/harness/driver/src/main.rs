@@ -13,14 +13,16 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::mpsc,
+    process::Command,
     time::{Duration, Instant},
 };
 
-use ephyra::{check, gens, Arbitrary, Config, Gen, GenExt};
+use ephyra::{
+    check, gens,
+    worker::{Env, FailureKind, Worker, WorkerSpec},
+    Arbitrary, Config, Gen, GenExt,
+};
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------- generators
@@ -534,10 +536,37 @@ impl Case {
 
 // ---------------------------------------------------------------- worker
 
-struct Worker {
-    build: PathBuf,
-    log: PathBuf,
-    child: Option<(Child, ChildStdin, BufReader<ChildStdout>)>,
+/// The Python worker, driven by `ephyra::worker`: `harness/worker.py` serves each case
+/// through `ephyra_worker.serve` (written by `ephyra worker-shim python`), which reports
+/// the litellm lines each case ran. The program and its arguments come from the build
+/// directory, never from a case.
+fn spawn_worker(build: &Path, out: &Path) -> Worker {
+    let py = std::env::var_os("LITELLM_PY").expect("source env.sh first");
+    let src = PathBuf::from(std::env::var_os("LITELLM_SRC").expect("source env.sh first"));
+    let spec = WorkerSpec::new(py)
+        .args([build.join("harness/worker.py")])
+        .cwd(build)
+        // Cleared, then only what env.sh sets for litellm: no cloud credentials reach
+        // the worker, or its stderr, which ends up in failure messages.
+        .env(Env::clear().pass([
+            "PYTHONPATH",
+            "PYTHONPYCACHEPREFIX",
+            "LITELLM_LOCAL_MODEL_COST_MAP",
+            "LITELLM_TELEMETRY",
+            "LITELLM_LOG",
+            "NO_PROXY",
+            "EPHYRA_SHIM_COVERAGE",
+            "LANG",
+        ]))
+        .timeout(Duration::from_secs(60))
+        .startup_timeout(Duration::from_secs(180))
+        // a clean exit at stop, for the mock server's shutdown
+        .grace(Duration::from_secs(30))
+        .max_message(16 << 20)
+        .state_dir(Some(out.join("workers")))
+        // the coverage grid shows litellm's own files, nothing else of the build
+        .source_roots([src.join("litellm")]);
+    Worker::spawn(spec).unwrap_or_else(|f| panic!("worker did not start: {f}"))
 }
 
 enum Answer {
@@ -547,99 +576,18 @@ enum Answer {
     Died,
 }
 
-impl Worker {
-    fn start(&mut self) {
-        let py = std::env::var("LITELLM_PY").expect("source env.sh first");
-        let worker = self.build.join("harness/worker.py");
-        let mut cmd = Command::new(&py);
-        if std::env::var("COVERAGE_FILE").is_ok() && std::env::var("COVERAGE_MODE").as_deref() == Ok("coverage") {
-            let src = std::env::var("LITELLM_SRC").unwrap();
-            cmd.args(["-m", "coverage", "run", "-p", &format!("--source={src}/litellm")]);
-        }
-        let mut child = cmd
-            .arg(&worker)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::from(fs::OpenOptions::new().create(true).append(true).open(&self.log).expect("worker log")))
-            .spawn()
-            .expect("start worker");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        self.child = Some((child, stdin, stdout));
-        match self.ask_raw("{\"ping\":1}", Duration::from_secs(180)) {
-            Some(_) => {}
-            None => panic!("worker did not start"),
-        }
-    }
-
-    fn ask_raw(&mut self, line: &str, limit: Duration) -> Option<String> {
-        let (child, stdin, stdout) = self.child.as_mut().unwrap();
-        if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_err() {
-            return None;
-        }
-        let pid = child.id().to_string();
-        let (done, wait) = mpsc::channel::<()>();
-        let watchdog = std::thread::spawn(move || {
-            let late = wait.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout);
-            if late {
-                let _ = Command::new("kill").args(["-9", &pid]).status();
-            }
-            late
-        });
-        let mut answer = String::new();
-        let read = stdout.read_line(&mut answer);
-        drop(done);
-        let late = watchdog.join().unwrap();
-        if late || read.is_err() || answer.is_empty() {
-            return None;
-        }
-        Some(answer)
-    }
-
-    fn ask(&mut self, case: &Value) -> Answer {
-        if self.child.is_none() {
-            self.start();
-        }
-        let t = Instant::now();
-        let line = json!({"case": case}).to_string();
-        match self.ask_raw(&line, Duration::from_secs(60)) {
-            Some(a) => {
-                let v: Value = serde_json::from_str(&a).expect("worker answer is JSON");
-                if v["ok"].as_bool() == Some(true) {
-                    Answer::Ok
-                } else {
-                    Answer::Fail(v["sig"].as_str().unwrap_or("harness__error__noanswer").into(), v["msg"].as_str().unwrap_or("").into())
-                }
-            }
-            None => {
-                self.kill();
-                if t.elapsed() >= Duration::from_secs(59) { Answer::Hang } else { Answer::Died }
-            }
-        }
-    }
-
-    fn kill(&mut self) {
-        if let Some((mut c, _, _)) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-
-    /// Clean exit so coverage.py writes its data.
-    fn quit(&mut self) {
-        if let Some((mut c, mut stdin, _)) = self.child.take() {
-            let _ = writeln!(stdin, "{{\"quit\":1}}");
-            drop(stdin);
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(30) {
-                if let Ok(Some(_)) = c.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+fn ask(worker: &mut Worker, case: &Value) -> Answer {
+    match worker.call::<_, Value>(&json!({"case": case})) {
+        Ok(v) if v["ok"].as_bool() == Some(true) => Answer::Ok,
+        Ok(v) => Answer::Fail(
+            v["sig"].as_str().unwrap_or("harness__error__noanswer").into(),
+            v["msg"].as_str().unwrap_or("").into(),
+        ),
+        Err(f) => match f.kind {
+            FailureKind::TimedOut { .. } => Answer::Hang,
+            FailureKind::Protocol { .. } => Answer::Fail("harness__error__protocol".into(), f.to_string()),
+            _ => Answer::Died,
+        },
     }
 }
 
@@ -754,8 +702,8 @@ fn main() {
     let mut stats = Stats { cases: 0, failures: 0, per_sig: HashMap::new(), harness_errors: 0, known_skips: HashMap::new(), masks: json!({}) };
     write_stats(&out, &stats);
 
-    let mut worker = Worker { build: build.clone(), log: out.join("worker-stderr.log"), child: None };
-    worker.start();
+    let mut worker = spawn_worker(&build, &out);
+    let source = worker.coverage_source();
     let providers = ["anthropic", "openai", "gemini", "bedrock"];
     let mut round: u64 = 0;
     // keep some time for shrinking and a clean worker exit
@@ -769,7 +717,9 @@ fn main() {
             .seed(rseed)
             .budget(left.min(Duration::from_secs(30)))
             .name(format!("litellm_{provider}"))
-            .no_regressions();
+            .no_regressions()
+            .coverage_source(source.clone())
+            .observer(worker.observer());
         config.shrink.max_steps = 300;
         config.shrink.timeout_ms = Some(left.min(Duration::from_secs(40)).as_millis() as u64);
         let mut first: Option<String> = None;
@@ -778,7 +728,7 @@ fn main() {
         let report = check(&config, ephyra::any::<Case>(), |c: Case| {
             calls += 1;
             let case = c.render(provider);
-            let (sig, msg) = match worker.ask(&case) {
+            let (sig, msg) = match ask(&mut worker, &case) {
                 Answer::Ok => return,
                 Answer::Fail(s, m) => (s, m),
                 Answer::Hang => (format!("hang__timeout__{provider}"), "no answer within 60 s".into()),
@@ -799,6 +749,8 @@ fn main() {
             fail(&sig, &msg);
         });
         stats.cases += report.tests;
+        // the report, with its `coverage source:`, `missing coverage:` and `worker:` lines
+        eprintln!("{report}");
         if let (Some(sig), Some((msg, case))) = (first, minimal) {
             if !report.passed() {
                 if sig.starts_with("harness__") {
@@ -811,13 +763,12 @@ fn main() {
                 write_finding(&out, &mut stats, &sig, &msg, &case, rseed, &build);
             }
         }
-        if let Some(a) = worker.child.is_some().then(|| worker.ask_raw("{\"counts\":1}", Duration::from_secs(30))).flatten() {
-            if let Ok(v) = serde_json::from_str::<Value>(&a) {
-                stats.masks = v["counts"].clone();
-            }
+        if let Ok(v) = worker.call::<_, Value>(&json!({"counts": 1})) {
+            stats.masks = v["counts"].clone();
         }
         write_stats(&out, &stats);
     }
-    worker.quit();
+    // closes the worker's stdin: it shuts its mock server down and exits
+    worker.stop();
     write_stats(&out, &stats);
 }
