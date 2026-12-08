@@ -433,9 +433,8 @@ mod worker_reports {
                 echo "{\"id\":$id,\"output\":$x,\"ephyra\":{\"cov\":{$src\"h\":[$h]}}}"
                 src=''
             done"#);
-        let mut config = base("worker_coverage")
-            .coverage_source(w.coverage_source())
-            .observer(w.observer());
+        let mut config =
+            base("worker_coverage").coverage_source(w.coverage_source()).observer(w.observer());
         config.coverage.enabled = true;
         config.coverage.targets = vec![ephyra::config::CoverageTarget::new("f.sh", 5..=5)];
         let report = check(&config, gens::int(0u8..=9), move |x| {
