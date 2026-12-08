@@ -218,7 +218,8 @@ All notable changes to `ephyra` are documented here. The format follows
   V8's precise coverage over the DevTools protocol, relayed through the worker's
   own stdin and stdout to an in-process inspector session, so no port is
   opened; the driver maps V8's UTF-16 ranges to lines itself, a line taking the
-  count of the innermost range around its first non-blank character. Scripts
+  count of the innermost range around its first character (after any closing
+  brackets). Scripts
   outside `node_modules` with a `file:` URL are covered, named by their path
   below the worker's working directory; what runs outside a request (a module's
   body at load, a timer between requests) is no input's. The relay refuses to

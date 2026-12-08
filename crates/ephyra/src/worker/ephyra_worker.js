@@ -7,7 +7,8 @@ if (inspector.url()) throw new Error(`the inspector listens at ${inspector.url()
 const out = process.stdout, say = out.write.bind(out), session = new inspector.Session();
 out.write = process.stderr.write.bind(process.stderr); // console.log and stray writes go to stderr
 session.connect();
-const reply = o => say(JSON.stringify(o) + '\n'), fail = e => ({ exception: e?.name ?? typeof e, message: String(e?.message ?? e) });
+const reply = o => say(JSON.stringify(o) + '\n'), text = f => { try { return String(f()); } catch { return '?'; } };
+const fail = e => ({ exception: text(() => typeof e?.name === 'string' ? e.name : typeof e), message: text(() => e?.message ?? e) });
 const json = v => JSON.stringify(v, (k, x) => { if (typeof x === 'number' && !isFinite(x)) throw new TypeError(`output is not JSON: ${x}`); return x; });
 let run;
 require('node:readline').createInterface({ input: process.stdin }).on('close', () => process.exit(0)).on('line', async line => {
@@ -20,7 +21,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('close', (
     if (!run) throw new TypeError(`${process.argv[1]} exports no function (module.exports, default or handle)`);
     return reply({ load: true });
   }
-  let output, text; try { output = await run(m.input, m); } catch (e) { output = fail(e); }
-  try { text = json(output === undefined ? null : output) ?? json(fail(new TypeError(`output is not JSON: ${typeof output}`))); } catch (e) { text = json(fail(e)); }
-  say(`{"id":${JSON.stringify(m.id)},"output":${text}}\n`);
+  let output, body; try { output = await run(m.input, m); } catch (e) { output = fail(e); }
+  try { body = json(output === undefined ? null : output) ?? json(fail(new TypeError(`output is not JSON: ${typeof output}`))); } catch (e) { body = json(fail(e)); }
+  say(`{"id":${JSON.stringify(m.id)},"output":${body}}\n`);
 });

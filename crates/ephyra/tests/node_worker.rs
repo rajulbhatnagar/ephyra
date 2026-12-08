@@ -218,6 +218,42 @@ fn the_relay_keeps_its_protocol() {
     assert!(coverage.unreached.is_empty(), "{text}");
 }
 
+/// Work an input leaves running (a timer, busy for longer than the timeout) holds up
+/// the coverage taken before the next request: that is no failure of the next input,
+/// which a fresh worker answers. And a thrown object without a prototype is an output.
+#[test]
+fn what_an_input_leaves_running_is_not_the_next_inputs_timeout() {
+    if !node_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("busy.js"),
+        "module.exports = x => {\n  if (x === 1) setTimeout(() => { const t = Date.now(); \
+         while (Date.now() - t < 3000); }, 100);\n  if (x === 3) throw Object.create(null);\n  \
+         return x;\n};\n",
+    )
+    .unwrap();
+    let spec = WorkerSpec::node("busy.js")
+        .cwd(dir.path())
+        .state_dir(None)
+        .timeout(std::time::Duration::from_millis(500));
+    let mut worker = Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+    let _source = worker.coverage_source();
+    assert_eq!(worker.call::<_, u32>(&1).unwrap_or_else(|f| f.fail()), 1);
+    // The timer fires after that request's coverage was taken, before the next request.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(worker.call::<_, u32>(&2).unwrap_or_else(|f| f.fail()), 2);
+    assert_eq!(worker.stats().spawns, 2, "{:?}", worker.warnings());
+    assert!(
+        worker.warnings().iter().any(|w| w.contains("fresh worker")),
+        "{:?}",
+        worker.warnings()
+    );
+    let thrown: Value = worker.call(&3).unwrap_or_else(|f| f.fail());
+    assert_eq!(thrown["exception"], "object", "{thrown}");
+}
+
 /// A CommonJS object's `handle` is called as a method: `this` is the object.
 #[test]
 fn a_handle_method_keeps_its_object() {

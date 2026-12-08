@@ -15,7 +15,9 @@
 //! Lines are split at `\n` only, as the grid shows them. A line's first character is
 //! its first that is neither blank nor a closing `}`, `)`, `]` or a `;` or `,` after
 //! one, so `} else if (y) {` reads at its `else`, which V8 counts with the branch that
-//! reaches it. A line holds code when it has a first character and that does not
+//! reaches it; but when that character is a `{` after such closers (`) {`, ending a
+//! header over several lines), the line reads at the last closer, outside the block
+//! V8 starts at the `{`. A line holds code when it has a first character and that does not
 //! start a `//` or `/*` comment or a `*` comment continuation (`*` then a blank, `/`,
 //! `*` or nothing: a line continuing `a\n  * b` reads as a comment). Lines inside a
 //! block comment or a template literal read as code of what is around them.
@@ -23,7 +25,8 @@
 //! A line belongs to the outermost function around its first character other than
 //! the script's top level (its module body) and V8's synthetic functions (named
 //! `<...>`: `<instance_members_initializer>`, whose range is a whole class body), so
-//! a class's field initializers, like its header, belong to no function.
+//! a class's field initializers, like its header, belong to no function. (A method
+//! with a computed name starting `<`, `['<x>']() {}`, is taken for one too.)
 
 use std::cmp::Reverse;
 
@@ -108,9 +111,16 @@ impl Script {
                 break;
             };
             let text = line.trim_start_matches(leading);
+            let mut at = line.len() - text.len();
+            // `) {`, a header's end, reads at its closer: V8 starts the block at `{`.
+            if text.starts_with('{')
+                && let Some((closer, _)) = line[..at].char_indices().rev().find(|&(_, c)| !blank(c))
+            {
+                at = closer;
+            }
             if is_code(text) {
                 lines.push(number);
-                points.push(offset + utf16(&line[..line.len() - text.len()]));
+                points.push(offset + utf16(&line[..at]));
             }
             offset += utf16(line) + 1;
         }
@@ -269,6 +279,11 @@ mod tests {
                 continue;
             };
             let rest = &line[at + c.len_utf8()..];
+            // A `{` after closers reads at the last of them.
+            let read = match line[..at].char_indices().rev().find(|&(_, d)| !js_blank(d)) {
+                Some((closer, _)) if c == '{' => closer,
+                _ => at,
+            };
             let next = rest.chars().next();
             let comment = match c {
                 '/' => matches!(next, Some('/' | '*')),
@@ -278,7 +293,7 @@ mod tests {
             if comment {
                 continue;
             }
-            let offset = source[..line_start + at].encode_utf16().count() as u64;
+            let offset = source[..line_start + read].encode_utf16().count() as u64;
             let inside = |b: &Block| b.start <= offset && offset < b.end;
             let mut best: Option<(u64, usize)> = None;
             for (k, b) in blocks.iter().enumerate() {
@@ -312,6 +327,9 @@ mod tests {
         "x",
         "} else {",
         "})",
+        ") {",
+        "  ) {",
+        "{",
         "]",
         ") +",
         ";",
@@ -453,6 +471,14 @@ mod tests {
         assert_eq!(line_counts(&script, &[body]), BTreeMap::from([(1, 1), (2, 1), (3, 1)]));
         let taken = f("f", &[(0, 53, 1), (38, 52, 0)]);
         assert_eq!(line_counts(&script, &[taken]), BTreeMap::from([(1, 1), (2, 1), (3, 0)]));
+        // A header over several lines: its `) {` ran even when the block did not.
+        let text = "function f(a) {\n  if (\n    a\n  ) {\n    return 1;\n  }\n}\n";
+        let script = Script::new(text);
+        let (open, close) =
+            (text.find("  ) {").unwrap() as u64 + 4, text.rfind("  }").unwrap() as u64 + 3);
+        let header = f("f", &[(0, text.len() as u64 - 1, 1), (open, close, 0)]);
+        let want = BTreeMap::from([(1, 1), (2, 1), (3, 1), (4, 1), (5, 0)]);
+        assert_eq!(line_counts(&script, &[header]), want);
         // `é` is one UTF-16 unit but two bytes; `😀` two units and four bytes.
         let text = "'é😀';\nx;\n";
         let script = Script::new(text);

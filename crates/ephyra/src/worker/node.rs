@@ -239,8 +239,7 @@ pub(super) fn prepare(
             let started = cover::start(live, deadline);
             give_up_on(live, started, limit)?;
             if live.node.lost.is_none() {
-                let cwd = spec.cwd.clone().unwrap_or_default();
-                live.node.coverage = Some(cover::Tracker::new(cwd));
+                live.node.coverage = Some(cover::Tracker::new(cover::resolve(spec.cwd.as_deref())));
             }
         }
         let line = exchange(live, &serde_json::json!({"load": 1}), deadline)
@@ -401,6 +400,15 @@ mod cover {
         script: Script,
         /// Per line of code, its counter once a function owns it.
         counters: Vec<Option<usize>>,
+    }
+
+    /// The worker's working directory as V8 names its scripts: absolute, symbolic
+    /// links resolved (a relative `cwd` is below this process's, as `node` starts in
+    /// it; none is this process's own).
+    pub(super) fn resolve(cwd: Option<&Path>) -> PathBuf {
+        let here = std::env::current_dir().unwrap_or_default();
+        let cwd = cwd.map_or_else(|| here.clone(), |cwd| here.join(cwd));
+        cwd.canonicalize().unwrap_or(cwd)
     }
 
     /// What one worker process's coverage was mapped to: its numbering, as the wire
@@ -938,6 +946,14 @@ module.exports = (input) => {
             assert_eq!(tracker.module_of("/w/lib/parse.js"), "lib::parse");
             assert_eq!(tracker.module_of("/elsewhere/x.mjs"), "elsewhere::x");
             assert_eq!(tracker.module_of("/w/.hidden"), ".hidden");
+            // The working directory is resolved as V8 resolves the scripts in it.
+            let dir = tempfile::tempdir().unwrap();
+            let real = dir.path().canonicalize().unwrap();
+            std::os::unix::fs::symlink(&real, real.join("link")).unwrap();
+            assert_eq!(resolve(Some(&real.join("link"))), real);
+            assert_eq!(resolve(None), std::env::current_dir().unwrap().canonicalize().unwrap());
+            let below = std::env::current_dir().unwrap().canonicalize().unwrap().join("src");
+            assert_eq!(resolve(Some(Path::new("src"))), below);
             assert_eq!(Tracker::name("lib::parse", "A.m"), "lib::parse::A::m");
             assert_eq!(Tracker::name("m", ""), "m::<anonymous>");
             let long = Tracker::name("m", &"é".repeat(MAX_NAME));
