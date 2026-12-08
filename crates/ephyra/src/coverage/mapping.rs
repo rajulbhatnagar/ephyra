@@ -118,8 +118,8 @@ const MAX_FILENAMES: usize = 256 << 20;
 /// more grow as they are read.
 const MAX_RESERVE: usize = 4096;
 
-/// The most lines one region may span: a region over more is corrupt (the
-/// grid and the line counts visit each of its lines).
+/// The most lines one region may span (the grid and the line counts visit
+/// each of its lines): a function with a region over more is left out.
 pub(crate) const MAX_REGION_LINES: u64 = 1 << 20;
 /// The most lines the regions of one function, and of a whole mapping, may
 /// span in all (each region counts its lines plus one): what the line counts
@@ -129,12 +129,12 @@ const MAX_MAPPING_LINES: u64 = 1 << 27;
 
 /// Parse the two sections. They need not be trusted (the binary of a worker,
 /// say): sizes and counts are checked against the bytes they describe, the
-/// filenames tables inflate to at most their declared size, the file names
-/// take at most [`MAX_FILENAMES`] bytes in all, a region spans at most
-/// [`MAX_REGION_LINES`] lines, and the regions of a function and of the
-/// mapping at most [`MAX_FUNCTION_LINES`] and [`MAX_MAPPING_LINES`] in all
-/// (a function past either is left out, and counted in
-/// [`Mapping::skipped`]); anything else is an error.
+/// filenames tables inflate to at most their declared size, and the file
+/// names take at most [`MAX_FILENAMES`] bytes in all; anything else is an
+/// error. A function is left out, and counted in [`Mapping::skipped`], when
+/// a region of it spans more than [`MAX_REGION_LINES`] lines, or its regions
+/// more than [`MAX_FUNCTION_LINES`] in all, or than what is left of
+/// [`MAX_MAPPING_LINES`] for the functions kept.
 pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
     let mut mapping = Mapping::default();
     // filenames_ref -> indices into mapping.files
@@ -304,12 +304,13 @@ fn decode_function(
             let (end_col, next) = uleb(data, next)?;
             pos = next;
             line = line.checked_add(line_delta).ok_or("region line out of range")?;
+            // Charged to the mapping only once the function is kept.
             if num_lines > MAX_REGION_LINES {
-                return Err(format!("a region spans {num_lines} lines"));
+                return Ok(None);
             }
-            match (own.checked_sub(num_lines + 1), lines.checked_sub(num_lines + 1)) {
-                (Some(left), Some(all)) => (own, *lines) = (left, all),
-                _ => return Ok(None),
+            match own.checked_sub(num_lines + 1) {
+                Some(left) => own = left,
+                None => return Ok(None),
             }
             let end_line = line.checked_add(num_lines).map(u32::try_from);
             let (Ok(start_line), Some(Ok(end_line))) = (u32::try_from(line), end_line) else {
@@ -336,6 +337,10 @@ fn decode_function(
                 false_counter,
             });
         }
+    }
+    match lines.checked_sub(MAX_FUNCTION_LINES - own) {
+        Some(left) => *lines = left,
+        None => return Ok(None),
     }
     Ok(Some(MappedFunction { expressions, regions }))
 }
@@ -625,7 +630,8 @@ mod tests {
         // Each level doubles 1: 2^64, saturated, not a count cut short.
         assert_eq!(f.line_counts(&[1]).into_values().max(), Some(u64::MAX));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        // A region over four billion lines, and line numbers that overflow.
+        // A region over four billion lines leaves its function out; line numbers
+        // that overflow are errors.
         for (line_delta, num_lines) in [(1, u64::from(u32::MAX)), (u64::MAX, 0), (u64::MAX, 1)] {
             let mut data = Vec::new();
             put_uleb(&mut data, 1);
@@ -639,7 +645,10 @@ mod tests {
                 put_uleb(&mut data, num_lines);
                 put_uleb(&mut data, 2);
             }
-            assert!(parse(&covmap, &covfun_of(&data)).is_err(), "{line_delta} {num_lines}");
+            match parse(&covmap, &covfun_of(&data)) {
+                Ok(m) => assert!(num_lines > MAX_REGION_LINES && m.skipped == 1, "{num_lines}"),
+                Err(_) => assert_eq!(line_delta, u64::MAX),
+            }
         }
         // 4096 regions of 2^20 lines each, over every line: more than a function
         // spans, so the function is left out and the mapping kept.
@@ -657,6 +666,25 @@ mod tests {
         }
         let mapping = parse(&covmap, &covfun_of(&data)).unwrap();
         assert_eq!((mapping.functions.len(), mapping.skipped), (0, 1));
+        // 48 such functions, then one of three regions of 2^20 lines: what the 48
+        // were left out for is not charged to the mapping, so the last one is kept.
+        let mut covfun = Vec::new();
+        for _ in 0..48 {
+            covfun.extend(covfun_of(&data));
+            covfun.resize(covfun.len().next_multiple_of(8), 0);
+        }
+        let mut small = Vec::new();
+        for v in [1, 1, 0, 3] {
+            put_uleb(&mut small, v);
+        }
+        for _ in 0..3 {
+            for v in [1, 1 << 20, 1, 1 << 20, 2] {
+                put_uleb(&mut small, v);
+            }
+        }
+        covfun.extend(covfun_of(&small));
+        let mapping = parse(&covmap, &covfun).unwrap();
+        assert_eq!((mapping.functions.len(), mapping.skipped), (1, 48));
     }
 
     #[cfg(ephyra_instrumented)]

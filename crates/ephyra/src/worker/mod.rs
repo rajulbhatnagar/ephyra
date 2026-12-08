@@ -420,7 +420,8 @@ impl WorkerSpec {
     /// counters with its children. A worker whose main thread waits for requests
     /// other than in a read of its stdin or a poll (a JVM, a thread parked on a
     /// futex) is never seen idle: the first two processes are each waited for up to
-    /// the startup timeout, then no process is waited for, with a warning.
+    /// the startup timeout (at least 2 s, at most 60 s), then no process is waited
+    /// for, with a warning; so are processes that write no profile.
     #[cfg(feature = "coverage")]
     pub fn llvm_coverage(mut self, binary: impl Into<PathBuf>) -> Self {
         self.llvm_binary = Some(binary.into());
@@ -1583,7 +1584,7 @@ mod tests {
     #[test]
     fn the_llvm_binary_is_found_as_the_program_is() {
         let tmp = tempfile::tempdir().unwrap();
-        let sh = find_binary(Path::new("sh"), tmp.path(), &Env::clear());
+        let sh = find_binary(Path::new("sh"), tmp.path(), &Env::clear().remove(["PATH"]));
         assert!(sh == Path::new("/bin/sh") || sh == Path::new("/usr/bin/sh"), "{sh:?}");
         std::fs::write(tmp.path().join("tool"), "").unwrap();
         let env = Env::clear().set("PATH", tmp.path().as_os_str());

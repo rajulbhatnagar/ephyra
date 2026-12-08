@@ -103,10 +103,12 @@ use super::{
 /// the worker waits for its first reply beyond the timeout: its startup
 /// timeout.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
-/// The least a fresh process is waited for, whatever the startup timeout.
+/// The least and the most a fresh process is waited for, whatever the
+/// startup timeout.
 const MIN_STARTUP: Duration = Duration::from_secs(2);
-/// After how many processes that were not idle in time no process is waited
-/// for.
+const MAX_STARTUP: Duration = Duration::from_secs(60);
+/// After how many processes that were not idle in time, or wrote no profile
+/// in time, no process is waited for that way.
 const MAX_UNIDLE: u32 = 2;
 /// The most notes kept for a run.
 const MAX_NOTES: usize = 16;
@@ -202,6 +204,8 @@ struct State {
     unwatched: Option<String>,
     /// Processes that were not idle in time.
     unidle: u32,
+    /// Processes waited for that wrote no profile.
+    unprofiled: u32,
     notes: Vec<String>,
 }
 
@@ -223,11 +227,12 @@ impl LlvmChild {
     /// A source for workers running `binary`, with a fresh profile directory
     /// of its own (mode 0700) under the system's temporary directory; a fresh
     /// worker process is waited for as long as `startup` (at least
-    /// [`MIN_STARTUP`]), while it runs and is not waiting for a request.
+    /// [`MIN_STARTUP`], at most [`MAX_STARTUP`]), while it runs and is not
+    /// waiting for a request.
     pub(crate) fn new(binary: PathBuf, startup: Duration) -> io::Result<LlvmChild> {
         // Absolute, as the worker may run in another directory.
         let dir = fresh_dir(&std::path::absolute(std::env::temp_dir())?)?;
-        let startup = startup.max(MIN_STARTUP);
+        let startup = startup.clamp(MIN_STARTUP, MAX_STARTUP);
         let state = State {
             model: Arc::new(Model::new(Vec::new(), Some(SourceMap::default()))),
             layout: None,
@@ -241,6 +246,7 @@ impl LlvmChild {
             missing: None,
             unwatched: None,
             unidle: 0,
+            unprofiled: 0,
             notes: Vec::new(),
         };
         Ok(LlvmChild { binary, dir, startup, state: Mutex::new(state), reader: Mutex::new(None) })
@@ -362,6 +368,8 @@ impl LlvmChild {
         }
         let (pid, mut start_time) = (p.pid, p.start_time);
         let path = self.path_of(pid);
+        // Once processes wrote no profile, later ones are not waited for.
+        let wait = wait && state.unprofiled < MAX_UNIDLE;
         // `None` when not waiting; `Some(None)` when waiting without end.
         let deadline = wait.then(|| Instant::now().checked_add(self.startup));
         // A process seen waiting for its first request with no profile yet
@@ -375,8 +383,11 @@ impl LlvmChild {
                         break Err(Unread::Incomplete(why));
                     }
                     match activity(pid, &mut start_time) {
+                        // It may have finished its profile before it exited.
                         Activity::Gone => {
-                            break Err(Unread::Incomplete(format!("{why} (the process exited)")));
+                            break read_profile(&path).map_err(|_| {
+                                Unread::Incomplete(format!("{why} (the process exited)"))
+                            });
                         },
                         Activity::Waiting if seen_waiting => {
                             break Err(Unread::Incomplete(format!(
@@ -394,6 +405,15 @@ impl LlvmChild {
         };
         if let Some(p) = state.process.as_mut() {
             p.start_time = start_time;
+        }
+        if wait && matches!(read, Err(Unread::Incomplete(_))) {
+            state.unprofiled += 1;
+            if state.unprofiled == MAX_UNIDLE {
+                state.note(format!(
+                    "{MAX_UNIDLE} worker processes wrote no profile while they were waited for: \
+                     later ones are not waited for"
+                ));
+            }
         }
         let (file, header, records) = read?;
         match &state.layout {
@@ -1398,6 +1418,41 @@ mod tests {
             let expected = if program == "true" { "exited" } else { "waits for its first request" };
             assert!(why.contains(expected), "{program}: {why}");
         }
+    }
+
+    /// Processes that write no profile are waited for, each up to the startup
+    /// timeout, until two did not; later ones are not waited for. No wait is
+    /// longer than [`MAX_STARTUP`], whatever the startup timeout.
+    #[test]
+    fn processes_that_write_no_profile_stop_being_waited_for() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let unbounded = LlvmChild::new(dir.path().join("b"), Duration::MAX).unwrap();
+        assert_eq!(unbounded.startup, MAX_STARTUP);
+        let source = LlvmChild::new(dir.path().join("b"), Duration::from_secs(2)).unwrap();
+        source.start_run();
+        let mut waits = Vec::new();
+        for _ in 0..3 {
+            // Busy, and never a profile: it is not the instrumented binary.
+            let mut process = std::process::Command::new("sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            source.starting();
+            source.started(process.id());
+            let started = Instant::now();
+            source.begin_case();
+            source.sending();
+            waits.push(started.elapsed());
+            assert!(matches!(source.end_case(), CaseCoverage::Missing(_)));
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+        assert!(waits[..2].iter().all(|w| *w >= Duration::from_secs(2)), "{waits:?}");
+        assert!(waits[2] < Duration::from_millis(500), "{waits:?}");
+        assert!(source.health().iter().any(|n| n.contains("wrote no profile")));
     }
 
     /// A worker with no startup limit, or a zero one, is read as any other.
