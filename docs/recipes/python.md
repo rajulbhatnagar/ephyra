@@ -46,7 +46,7 @@ ephyra_worker.serve(lambda s: rle.decode(rle.encode(s)), targets=[rle])
 
 - `serve(handle, targets)` calls `handle` with each request's input, decoded from JSON;
   what it returns is the output, and must serialize to JSON (NaN does not). An
-  exception becomes the output `{"exception": "<type>", "message": "<text>"}`, and the
+  `Exception` becomes the output `{"exception": "<type>", "message": "<text>"}`, and the
   innermost frame in the targets is where the input failed, for fault localization.
 - `targets` are modules, packages (every file below them) or paths whose functions are
   covered. Module and class bodies run at import, before any request, and are not

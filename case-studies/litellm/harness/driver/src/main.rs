@@ -594,7 +594,8 @@ fn ask(worker: &mut Worker, case: &Value) -> Answer {
             FailureKind::Crashed { .. } => Answer::Died(f.to_string()),
             FailureKind::Protocol { .. } => Answer::Fail("harness__error__protocol".into(), f.to_string()),
             // no worker to blame a case on: a harness error, not a crash finding
-            _ => Answer::Fail("harness__error__spawn".into(), f.to_string()),
+            FailureKind::Spawn(_) => Answer::Fail("harness__error__spawn".into(), f.to_string()),
+            _ => Answer::Fail("harness__error__worker".into(), f.to_string()),
         },
     }
 }
@@ -781,6 +782,11 @@ fn main() {
                 stats.cases += 1; // the failing case itself
                 eprintln!("FAIL {sig} (round {round}, {calls} calls)");
                 write_finding(&out, &mut stats, &sig, &msg, &case, rseed, &build);
+                if sig == "harness__error__spawn" {
+                    // later cases would pass as a known signature without reaching litellm
+                    eprintln!("stopping: the worker does not start");
+                    break;
+                }
             }
         }
         // only a live worker: a fresh one would start just to report empty counts
