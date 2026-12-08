@@ -29,7 +29,7 @@ coverage-model = ["json"]
 # In-process LLVM coverage counters (needs `-C instrument-coverage` on the
 # final build; detected by the build script): `coverage-model` plus the
 # reader of the running binary's profile data and coverage mapping.
-coverage = ["coverage-model", "dep:rustc-demangle", "dep:miniz_oxide", "dep:object"]
+coverage = ["coverage-model", "dep:rustc-demangle", "dep:cpp_demangle", "dep:miniz_oxide", "dep:object"]
 # Assume the build is instrumented even when the build script cannot see
 # the flag (profile rustflags, `cargo rustc -- ...`).
 coverage-force = ["coverage"]
@@ -39,6 +39,7 @@ worker = ["json", "dep:libc"]
 
 [dependencies]
 rustc-demangle = { version = "0.1", optional = true }
+cpp_demangle = { version = "0.4", optional = true }
 miniz_oxide = { version = "0.9", optional = true }
 object = { version = "0.41", optional = true, default-features = false, features = ["read", "std"] }
 ephyra-macros = { version = "=0.0.1", path = "../ephyra-macros", optional = true }

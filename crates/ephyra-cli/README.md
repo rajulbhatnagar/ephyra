@@ -15,8 +15,10 @@ ephyra visualize
 `ephyra test` routes reports, OpenPBTStats observation traces, coverage
 pages, targets, profraw images and regressions into `.ephyra` and uses an
 isolated instrumented Cargo target directory. Pass `--no-instrument` for the
-ordinary build, `--dir` to choose another artifact root, or `--` before test
-harness arguments.
+ordinary build, `--rustflags FLAGS` to append flags to every run's
+`RUSTFLAGS` (C or C++ linked into the test binary needs its link arguments
+there: `docs/recipes/cpp.md`), `--dir` to choose another artifact root, or
+`--` before test harness arguments.
 
 `ephyra visualize` opens a local page over the artifact root (grid pages,
 latest reports, targets, discovered tests) that discovers and runs any

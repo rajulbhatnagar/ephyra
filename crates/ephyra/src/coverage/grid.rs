@@ -88,7 +88,7 @@ impl Grid {
             .iter()
             .max_by_key(|&&fi| {
                 (
-                    all[fi].name.ends_with("::__ephyra_property"),
+                    all[fi].path.ends_with("::__ephyra_property"),
                     self.entered.get(&fi).copied().unwrap_or(0),
                 )
             })
@@ -116,7 +116,8 @@ impl Grid {
                 let end = lines.last().and_then(|l| l[0].as_u64()).unwrap_or(0);
                 files.entry(file).or_default().push(json!({
                     "name": function.name,
-                    "module": module_of(&function.name),
+                    "path": function.path,
+                    "module": module_of(&function.path),
                     "start": start,
                     "end": end,
                     "inputs": entered,

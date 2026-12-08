@@ -172,7 +172,7 @@ button:hover { border-color: var(--accent); }
   // The crate under test: the most common first segment.
   var crateName = (function () {
     var counts = {}, best = "";
-    functions.forEach(function (fn) { var s = segments(fn.name)[0]; counts[s] = (counts[s] || 0) + 1; if (counts[s] > (counts[best] || 0)) best = s; });
+    functions.forEach(function (fn) { var s = segments(fn.path || fn.name)[0]; counts[s] = (counts[s] || 0) + 1; if (counts[s] > (counts[best] || 0)) best = s; });
     return best;
   })();
   function makeNode(key, sep, parent) {
@@ -187,7 +187,7 @@ button:hover { border-color: var(--accent); }
     var top = makeNode("everything", "::", null);
     functions.forEach(function (fn, i) {
       var path = [];
-      var segs = segments(fn.name);
+      var segs = segments(fn.path || fn.name); // the qualified name, without a file prefix or parameters
       if (grouping === "file") {
         display(fn.file).split("/").forEach(function (s) { path.push([s, "/"]); });
         if (segs.length > 1 && segs[0] === crateName) segs = segs.slice(1);

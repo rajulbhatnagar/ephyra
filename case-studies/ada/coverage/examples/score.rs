@@ -54,7 +54,7 @@ fn reach(ada: &BTreeSet<usize>, from: u64, n: u64) -> BTreeSet<usize> {
     hit
 }
 
-/// The area of an ada function, from its demangled-ish mangled name.
+/// The area of an ada function, from its mangled profile name (`Function::symbol`).
 fn area(name: &str) -> &'static str {
     let n = name.rsplit(':').next().unwrap_or(name);
     for (key, label) in [
@@ -84,8 +84,8 @@ fn main() {
     let secs = t.elapsed().as_secs();
     let fresh = reach(&ada, 1_000_000, n);
     let mut by_area: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
-    for f in Functions::get().all().iter().filter(|f| is_ada(&f.name)) {
-        let e = by_area.entry(area(&f.name)).or_default();
+    for f in Functions::get().all().iter().filter(|f| is_ada(&f.symbol)) {
+        let e = by_area.entry(area(&f.symbol)).or_default();
         e.1 += f.counters.len();
         e.0 += f.counters.clone().filter(|c| hit.contains(c)).count();
     }
@@ -95,16 +95,15 @@ fn main() {
         fresh.len(),
         ada.len()
     );
-    // EA_GAPS=N: the N functions missing the most counters (mangled names;
-    // pipe through c++filt).
+    // EA_GAPS=N: the N functions missing the most counters.
     if let Some(k) = std::env::var("EA_GAPS").ok().and_then(|v| v.parse::<usize>().ok()) {
         let mut gaps: Vec<(usize, usize, String)> = Functions::get()
             .all()
             .iter()
-            .filter(|f| is_ada(&f.name))
+            .filter(|f| is_ada(&f.symbol))
             .map(|f| {
                 let missed = f.counters.clone().filter(|c| !hit.contains(c)).count();
-                (missed, f.counters.len(), f.name.rsplit(':').next().unwrap_or(&f.name).to_owned())
+                (missed, f.counters.len(), f.name.clone())
             })
             .filter(|g| g.0 > 0)
             .collect();

@@ -30,10 +30,10 @@ fn main() {
 fn usage(code: i32) -> ! {
     eprintln!(
         "usage:\n\
-           ephyra test [--dir DIR] [--no-instrument] [--target-dir DIR] [--cargo PATH] [--] [CARGO TEST ARGS...]\n\
-           ephyra check [NAME...] [--list] [--tests N] [--dir DIR] [--no-instrument] [--target-dir DIR] [--cargo PATH] [-- CARGO ARGS...]\n\
+           ephyra test [--dir DIR] [--no-instrument] [--rustflags FLAGS] [--target-dir DIR] [--cargo PATH] [--] [CARGO TEST ARGS...]\n\
+           ephyra check [NAME...] [--list] [--tests N] [--dir DIR] [--no-instrument] [--rustflags FLAGS] [--target-dir DIR] [--cargo PATH] [-- CARGO ARGS...]\n\
            ephyra guide\n\
-           ephyra visualize [--dir DIR] [--port PORT] [--cargo-args ARGS] [--no-instrument] [--target-dir DIR] [--cargo PATH]\n\n\
+           ephyra visualize [--dir DIR] [--port PORT] [--cargo-args ARGS] [--no-instrument] [--rustflags FLAGS] [--target-dir DIR] [--cargo PATH]\n\n\
          `test` runs cargo test with Ephyra reports, traces, coverage pages, targets and\n\
          regressions routed into DIR (default .ephyra). Instrumentation is on by default.\n\n\
          `check` reads the workspace's #[ephyra::test] and #[ephyra::generator]\n\
@@ -47,6 +47,9 @@ fn usage(code: i32) -> ! {
          --tests N           inputs per check (default 10000)\n\
          --cargo-args ARGS   extra arguments for every cargo run from the visualization\n\
          --no-instrument     do not append -C instrument-coverage to RUSTFLAGS\n\
+         --rustflags FLAGS   append FLAGS to the RUSTFLAGS of every run (repeatable), e.g. the\n\
+                             link arguments of C/C++ linked into the test binary; RUSTFLAGS\n\
+                             replaces .cargo/config.toml rustflags, so give every flag needed\n\
          --target-dir DIR    CARGO_TARGET_DIR (default: environment, else target/cov)\n\
          --cargo PATH        cargo executable (default: cargo)"
     );
@@ -72,6 +75,10 @@ fn common_option(options: &mut serve::Options, args: &[String], i: &mut usize) -
             options.target_dir = Some(PathBuf::from(next_value(args, *i, "--target-dir")));
         },
         "--cargo" => options.cargo = PathBuf::from(next_value(args, *i, "--cargo")),
+        "--rustflags" => {
+            let flags = next_value(args, *i, "--rustflags");
+            options.rustflags.extend(flags.split_whitespace().map(String::from));
+        },
         "--no-instrument" => {
             options.instrument = false;
             *i += 1;
@@ -175,6 +182,7 @@ fn visualize(args: &[String]) {
     let dir = options.dir.clone();
     let cargo_args = options.cargo_args.join(" ");
     let instrument = options.instrument;
+    let rustflags = options.rustflags.join(" ");
     let server = match serve::start(options) {
         Ok(server) => server,
         Err(e) => {
@@ -197,9 +205,10 @@ fn visualize(args: &[String]) {
     println!("  targets {}/targets.jsonl     (read by the next run)", dir.display());
     println!("  tests   {}/tests.json        (written by \"Discover tests\")", dir.display());
     println!(
-        "  runs    cargo {}{} from {}",
+        "  runs    cargo {}{}{} from {}",
         if cargo_args.is_empty() { "…".to_string() } else { format!("… {cargo_args}") },
         if instrument { " with -C instrument-coverage" } else { "" },
+        if rustflags.is_empty() { String::new() } else { format!(" and RUSTFLAGS += {rustflags}") },
         std::env::current_dir().map_or("here".to_string(), |d| d.display().to_string())
     );
     println!("Press Ctrl-C to stop.");

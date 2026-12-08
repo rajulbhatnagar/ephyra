@@ -11,6 +11,12 @@
 //! function here reports [`available`] as `false` and does nothing, so a
 //! test suite that opts into coverage still compiles and runs uninstrumented.
 //!
+//! C and C++ code compiled by clang with `-fprofile-instr-generate
+//! -fcoverage-mapping` and linked into the test binary is read the same
+//! way, with the `coverage-force` feature (the build script cannot see
+//! clang's flags) and clang's profile runtime linked in; the repository's
+//! `docs/recipes/cpp.md` has the configuration. C++ names read demangled.
+//!
 //! Counters are process-global and incremented atomically by the compiled
 //! code, so a [`Snapshot`] taken with atomic loads is race-free, but other
 //! threads running the same code pollute the [`Delta`] between two

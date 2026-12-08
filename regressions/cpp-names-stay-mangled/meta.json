@@ -1,0 +1,24 @@
+{
+ "id": "cpp-names-stay-mangled",
+ "title": "C++ functions linked into the test binary are reported by their mangled names, and a local function loses its file",
+ "class": "report-function-names",
+ "symptom": "wrong-result",
+ "issue": null,
+ "cause": "profile names were demangled with rustc_demangle only, which accepts no Itanium C++ function symbol, and the file prefix of a local function was stripped before `_ZN` whether or not the symbol then demangled",
+ "reported_by": "the multi-language RFC's spike (0 of 5301 libstdc++ symbols demangled)",
+ "fixed_by": "Rajul Bhatnagar",
+ "oracles": [
+  {
+   "target": "lib",
+   "features": "coverage",
+   "name": "coverage::names::tests::profile_names_read_demangled_and_distinct"
+  }
+ ],
+ "regression": [
+  {
+   "target": "lib",
+   "features": "coverage",
+   "name": "coverage::names::tests::cxx_names_read_demangled_with_their_file"
+  }
+ ]
+}

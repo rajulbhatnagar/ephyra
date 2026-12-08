@@ -212,7 +212,7 @@ where
             .functions()
             .iter()
             .enumerate()
-            .filter(|(_, f)| crate::coverage::is_property_fn(&f.name, property_type))
+            .filter(|(_, f)| crate::coverage::is_property_fn(&f.path, property_type))
             .map(|(i, _)| i)
             .collect();
         extra.extend(property_fns.iter().copied());
