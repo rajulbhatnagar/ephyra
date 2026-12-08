@@ -15,21 +15,26 @@
 //! Before its first request a fresh worker gets `Profiler.enable`,
 //! `Profiler.startPreciseCoverage` (call counts, block coverage), `Debugger.enable`
 //! (for `Debugger.getScriptSource`) with every pause skipped (a `debugger` statement
-//! would stop the thread the session runs on), then `load`. Coverage is taken
-//! (`Profiler.takePreciseCoverage`, which resets the counts) before every request and
-//! after its reply: what ran before (the module's body, a timer an earlier request
-//! left) is no request's, and only the functions it reports are kept; what ran
-//! between is the request's. Async work a request leaves running past its reply is
-//! the next request's only if it runs while that one does. V8's ranges are mapped to
+//! would stop the thread the session runs on), then `load`, then a take
+//! (`Profiler.takePreciseCoverage`, which resets the counts) whose functions (the
+//! module's) go in the table and whose hits (its body's) are no request's. From then
+//! on the relay takes coverage itself, in the same event-loop turn as it calls the
+//! function and as the call returns, and answers the driver's take after the reply
+//! with both: the first with its counts zeroed (what ran between requests, a timer
+//! an earlier request left: its functions join the table, its hits are no
+//! request's), then the second (the request's). What runs while an `async` function
+//! awaits counts as its request's. Before a later request the driver makes one round
+//! trip (`Profiler.enable`) to see that the worker is free. V8's ranges are mapped to
 //! lines ([`coverage::v8`](crate::coverage::v8)) and handed on in the generic wire
 //! format.
 //!
 //! What is covered: every script with a `file:` URL outside `node_modules`.
 //!
 //! The worker is not trusted. Each line it writes is read up to 64 MiB; lone UTF-16
-//! surrogates, which JSON can carry and serde cannot, read as U+FFFD; the coverage
-//! taken before a request, and the one after, each have the call's time limit, for
-//! every DevTools call they make together; what a process may
+//! surrogates, which JSON can carry and serde cannot, read as U+FFFD; what the driver
+//! does before a request, and the take after its reply, each have the call's time
+//! limit, for every DevTools call they make together (the relay's own takes count in
+//! the request's); what a process may
 //! make the driver remember is bounded (scripts, lines, counters). A reply that cannot
 //! be followed (a wrong id, not JSON) ends the worker; a DevTools call that fails ends
 //! the worker process's coverage, each later input's coverage reading as missing.
@@ -861,6 +866,43 @@ module.exports = (input) => {
                 std::thread::sleep(std::time::Duration::from_micros(300 * (i % 7)));
                 assert_eq!(run("plain"), [6, 9], "call {i}");
             }
+        }
+
+        /// A script a timer loads between requests puts all its functions in the table,
+        /// those never called too: `b` is unreached, not unknown.
+        #[test]
+        fn a_script_loaded_between_requests_is_in_the_table() {
+            use crate::coverage::CoverageSource;
+            if !node_ready() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("m.js"),
+                "let lazy;\nmodule.exports = (input) => {\n  if (input === 'load') {\n    \
+                 setTimeout(() => {\n      lazy = require('./lazy.js');\n    }, 0);\n  }\n  \
+                 if (input === 'call') {\n    return lazy.a();\n  }\n  return 1;\n};\n",
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("lazy.js"),
+                "exports.a = () => {\n  return 1;\n};\nexports.b = () => {\n  return 2;\n};\n",
+            )
+            .unwrap();
+            let spec = crate::worker::WorkerSpec::node("m.js").cwd(dir.path()).state_dir(None);
+            let mut worker = crate::worker::Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+            let source = std::sync::Arc::clone(&worker.coverage);
+            for input in ["load", "plain", "call"] {
+                source.begin_case();
+                let got: u32 = worker.call(&input).unwrap_or_else(|f| f.fail());
+                assert_eq!(got, 1);
+                source.end_case();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let model = source.model();
+            let mut names: Vec<&str> = model.functions().iter().map(|f| f.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["lazy::exports::a", "lazy::exports::b", "m::module::exports"]);
         }
 
         const CLASSES: &str = "\
