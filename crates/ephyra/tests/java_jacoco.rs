@@ -279,7 +279,8 @@ fn the_java_worker_reports_and_localizes() {
     let mut worker = spawn(dir, &jars);
     // After a request is answered, the agent's premain has run: a socket it opened would
     // be held by now.
-    let _: Value = worker.call(&1).unwrap_or_else(|f| f.fail());
+    // (A classifier input: `Shade` and its switch map stay unloaded until the run.)
+    let _: Value = worker.call(&"12").unwrap_or_else(|f| f.fail());
     let pid = worker.pid().unwrap();
     let fds: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()

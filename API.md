@@ -399,10 +399,12 @@ let java = Java::new("com.example.Harness", "jacoco/jacocoagent.jar", "com.examp
 let mut worker = Worker::spawn(WorkerSpec::java(java))?; // Harness: public static String handle(String json)
 ```
 
-`MapGen` builds the probe -> line table once at spawn; each reply carries the agent's
-execution data, which ephyra parses (`coverage source: jacoco (probes), no counts`). The
-agent runs with `output=none`: no port is opened, and `JAVA_TOOL_OPTIONS`,
-`JDK_JAVA_OPTIONS` and `_JAVA_OPTIONS` reach the JVM only when `Env::set` sets them.
+`MapGen` checks the handler and builds the probe -> line table once at spawn
+(`Java::table_timeout`, default 5 minutes); each reply carries the agent's execution data,
+which ephyra parses (`coverage source: jacoco (probes), no counts`). The agent runs with
+`output=none`, so what ephyra starts opens no port; `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`,
+`_JAVA_OPTIONS`, `OPENJ9_JAVA_OPTIONS` and `IBM_JAVA_OPTIONS` reach the JVM only when
+`Env::set` sets them (`Java::jvm_args` are the caller's, unchecked).
 
 ## The `ephyra` command
 
