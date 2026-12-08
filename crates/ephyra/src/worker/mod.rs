@@ -535,19 +535,21 @@ impl Worker {
         let llvm = match spec.llvm_binary.as_mut() {
             Some(binary) => {
                 *binary = find_binary(binary, spec.cwd.as_deref().unwrap_or(&here), &spec.env);
-                let source = crate::coverage::llvm_child::LlvmChild::new(binary.clone()).map_err(
-                    |error| {
-                        WorkerFailure {
-                            kind: FailureKind::Spawn(io::Error::new(
-                                error.kind(),
-                                format!("the directory for the worker's profiles: {error}"),
-                            )),
-                            request: 0,
-                            served: 0,
-                            stderr: Tail::default(),
-                        }
-                    },
-                )?;
+                let source = crate::coverage::llvm_child::LlvmChild::new(
+                    binary.clone(),
+                    spec.startup_timeout,
+                )
+                .map_err(|error| {
+                    WorkerFailure {
+                        kind: FailureKind::Spawn(io::Error::new(
+                            error.kind(),
+                            format!("the directory for the worker's profiles: {error}"),
+                        )),
+                        request: 0,
+                        served: 0,
+                        stderr: Tail::default(),
+                    }
+                })?;
                 Some(Arc::new(source))
             },
             None => None,
@@ -1070,7 +1072,11 @@ fn find_binary(binary: &Path, cwd: &Path, env: &Env) -> PathBuf {
             .or_else(|| std::env::var_os("PATH"));
         let mut found =
             path.iter().flat_map(std::env::split_paths).map(|dir| cwd.join(dir).join(binary));
-        if let Some(found) = found.find(|candidate| candidate.is_file()) {
+        let executable = |candidate: &PathBuf| {
+            use std::os::unix::fs::PermissionsExt;
+            candidate.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        if let Some(found) = found.find(executable) {
             return found;
         }
     }

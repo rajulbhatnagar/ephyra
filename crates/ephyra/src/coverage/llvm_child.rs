@@ -17,21 +17,27 @@
 //! the directory (a grandchild's), and the directory is removed when the
 //! worker is dropped.
 //!
-//! A process's counters are read once it is idle: blocked reading its next
-//! request, as `/proc/<pid>/syscall` shows. What it runs after a reply, up
-//! to that read, is then the input's every time, not depending on how soon
-//! the counters are read. When that cannot be seen (no access to the file,
-//! or the process does not become idle in time), the counters are read
-//! without waiting from then on, with a note.
+//! A process's counters are read after each reply once it is idle: blocked
+//! reading its standard input, or in any poll, as `/proc/<pid>/syscall`
+//! shows (or blocked writing a full stdout or stderr pipe, which only the
+//! worker drains). What it runs after a reply, up to that read, is then the
+//! request's every time, not depending on how soon the counters are read. A
+//! process that is not idle within the worker's startup timeout (at start)
+//! or a second (after a reply) is read without waiting from then on, and
+//! every process once two were not, or once no process can be seen at all
+//! (no access to the file), with a note. A child that waits in another way
+//! (a thread parked on a futex) is never seen idle, and one that does more
+//! work from an event loop after its reply has it read part way.
 //!
 //! What is credited to whom:
 //!
 //! - What a process ran before its first request (its startup) is the run's:
 //!   it is read when the first request is about to be sent, once the process
 //!   waits for it.
-//! - What it ran during an input is the input's, including what it ran after
-//!   its reply until it was idle, and what a process that crashed on the
-//!   input ran: its counters stay in the file.
+//! - What it ran for a request of an input is the input's, including what it
+//!   ran after its reply until it was idle (read at each reply, so a process
+//!   replaced between two requests of one input keeps the first's), and what
+//!   a process that crashed on the input ran: its counters stay in the file.
 //! - What it ran between inputs is the run's (an unbracketed call, a thread).
 //! - When the worker retries a request on a fresh process, what the first
 //!   process ran of it is the run's, as the worker does not blame the input.
@@ -90,13 +96,14 @@ use super::{
     },
 };
 
-/// How long the source waits for a process that has not been sent a request
-/// to have written its profile.
-const PROFILE_WAIT: Duration = Duration::from_secs(2);
-/// How long the source waits for a process to be idle after a reply.
+/// How long the source waits for a process to be idle after a reply. A fresh
+/// process is waited for (to write its profile, then to be idle) as long as
+/// the worker waits for its first reply beyond the timeout: its startup
+/// timeout.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
-/// How long it waits for a fresh process to be idle, its startup done.
-const STARTUP_WAIT: Duration = Duration::from_secs(5);
+/// After how many processes that were not idle in time no process is waited
+/// for.
+const MAX_UNIDLE: u32 = 2;
 /// The most notes kept for a run.
 const MAX_NOTES: usize = 16;
 
@@ -107,6 +114,8 @@ type Reader = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub(crate) struct LlvmChild {
     binary: PathBuf,
     dir: PathBuf,
+    /// How long a fresh process is waited for.
+    startup: Duration,
     state: Mutex<State>,
     reader: Mutex<Option<Reader>>,
 }
@@ -134,6 +143,11 @@ struct Proc {
     this_case: bool,
     /// It is gone: it is not waited for to be idle.
     gone: bool,
+    /// It was not idle in time once: it is not waited for again.
+    unwatched: bool,
+    /// When it started, from `/proc/<pid>/stat`: a process with its pid and
+    /// another start is another process.
+    start_time: Option<u64>,
     /// Its counters over the read range when last read.
     seen: Option<Vec<u64>>,
     /// Why its profile can no longer be read.
@@ -150,6 +164,8 @@ impl Proc {
             in_flight: false,
             this_case: false,
             gone: false,
+            unwatched: false,
+            start_time: None,
             seen: None,
             lost: None,
         }
@@ -178,15 +194,20 @@ struct State {
     in_case: bool,
     /// Why the current input's coverage is missing.
     missing: Option<String>,
-    /// Why processes are no longer waited for to be idle, once they are not.
+    /// Why no process is waited for to be idle any more.
     unwatched: Option<String>,
+    /// Processes that were not idle in time.
+    unidle: u32,
     notes: Vec<String>,
 }
 
 impl State {
     /// Note `why` for the run's report, once, up to [`MAX_NOTES`].
     fn note(&mut self, why: String) {
-        if self.notes.len() < MAX_NOTES && !self.notes.contains(&why) {
+        if self.notes.contains(&why) {
+            return;
+        }
+        if self.notes.len() < MAX_NOTES {
             self.notes.push(why);
         } else if self.notes.len() == MAX_NOTES {
             self.notes.push("further notes of the llvm child source are left out".to_string());
@@ -196,8 +217,9 @@ impl State {
 
 impl LlvmChild {
     /// A source for workers running `binary`, with a fresh profile directory
-    /// of its own (mode 0700) under the system's temporary directory.
-    pub(crate) fn new(binary: PathBuf) -> io::Result<LlvmChild> {
+    /// of its own (mode 0700) under the system's temporary directory; a fresh
+    /// worker process is waited for as long as `startup`.
+    pub(crate) fn new(binary: PathBuf, startup: Duration) -> io::Result<LlvmChild> {
         let dir = fresh_dir(&std::env::temp_dir())?;
         let state = State {
             model: Arc::new(Model::new(Vec::new(), Some(SourceMap::default()))),
@@ -211,9 +233,10 @@ impl LlvmChild {
             in_case: false,
             missing: None,
             unwatched: None,
+            unidle: 0,
             notes: Vec::new(),
         };
-        Ok(LlvmChild { binary, dir, state: Mutex::new(state), reader: Mutex::new(None) })
+        Ok(LlvmChild { binary, dir, startup, state: Mutex::new(state), reader: Mutex::new(None) })
     }
 
     /// The `LLVM_PROFILE_FILE` a worker process runs with.
@@ -264,16 +287,23 @@ impl LlvmChild {
         }
     }
 
-    /// The current worker process answered the request it was sent.
+    /// The current worker process answered the request it was sent: what it
+    /// ran for it, until it is idle, is read now, the input's (the run's for a
+    /// request outside an input).
     pub(crate) fn replied(&self) {
-        if let Some(p) = self.lock().process.as_mut() {
-            p.in_flight = false;
-        }
+        let mut state = self.lock();
+        let Some(p) = state.process.as_mut() else {
+            return;
+        };
+        p.in_flight = false;
+        let outside = !state.in_case;
+        self.read(&mut state, false, outside);
     }
 
     /// The request in flight is about to be retried on a fresh process: what
     /// the current one ran of it is the run's, as the worker does not blame
-    /// the input for its failure.
+    /// the input for its failure (what it ran for earlier requests was read
+    /// at their replies).
     pub(crate) fn retrying(&self) {
         if let Some(p) = self.lock().process.as_mut() {
             p.in_flight = false;
@@ -324,7 +354,7 @@ impl LlvmChild {
             return Ok(());
         }
         let path = self.path_of(p.pid);
-        let deadline = Instant::now() + PROFILE_WAIT;
+        let deadline = Instant::now() + self.startup;
         let (file, header, records) = loop {
             match read_profile(&path) {
                 Ok(read) => break read,
@@ -472,7 +502,7 @@ impl LlvmChild {
         if range.is_empty() {
             return;
         }
-        self.await_idle(state, if fresh { STARTUP_WAIT } else { IDLE_WAIT });
+        self.await_idle(state, if fresh { self.startup } else { IDLE_WAIT });
         let now = match self.counters(state, &range) {
             Ok(now) => now,
             Err(why) => {
@@ -493,42 +523,53 @@ impl LlvmChild {
     }
 
     /// Wait, for at most `limit`, until the current process is idle: blocked
-    /// reading its next request. Not for a process that is gone or has a
-    /// request in flight, nor once processes could not be seen idle.
+    /// reading its next request. Not for a process that is gone, has a
+    /// request in flight or was not idle in time once, nor once no process is
+    /// waited for.
     fn await_idle(&self, state: &mut State, limit: Duration) {
-        let Some(p) = state.process.as_ref() else {
+        let Some(p) = state.process.as_mut() else {
             return;
         };
-        if p.gone || p.in_flight || state.unwatched.is_some() {
+        if p.gone || p.in_flight || p.unwatched || state.unwatched.is_some() {
             return;
         }
         let pid = p.pid;
         let deadline = Instant::now() + limit;
         let mut pause = Duration::from_micros(20);
-        let why = loop {
-            match activity(pid) {
+        loop {
+            match activity(pid, &mut p.start_time) {
                 Activity::Waiting | Activity::Gone => return,
                 Activity::Busy if Instant::now() < deadline => {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(1));
                 },
-                Activity::Busy => {
-                    break format!(
-                        "worker process {pid} was not idle (blocked reading its next request) \
-                         within {} ms",
-                        limit.as_millis()
-                    );
-                },
+                Activity::Busy => break,
                 Activity::Unknown(why) => {
-                    break format!("whether worker process {pid} is idle cannot be seen: {why}");
+                    let why = format!(
+                        "whether worker process {pid} is idle cannot be seen ({why}): worker \
+                         processes are read without waiting for them to be idle, so what one \
+                         runs after a reply may be the run's instead of the input's"
+                    );
+                    state.unwatched = Some(why.clone());
+                    state.note(why);
+                    return;
                 },
             }
-        };
-        let why = format!(
-            "{why}; its counters, and later processes', are read without waiting from now on, \
-             so what a process runs after a reply may be the run's instead of the input's"
+        }
+        p.unwatched = true;
+        state.unidle += 1;
+        let mut why = format!(
+            "worker process {pid} was not idle (blocked reading its next request) within {} \
+             ms; it is read without waiting from now on, so what it runs after a reply may be \
+             the run's instead of the input's",
+            limit.as_millis()
         );
-        state.unwatched = Some(why.clone());
+        if state.unidle >= MAX_UNIDLE {
+            why.push_str(&format!(
+                ", and so is every later process, as {MAX_UNIDLE} were not idle in time"
+            ));
+            state.unwatched = Some(why.clone());
+        }
         state.note(why);
     }
 
@@ -571,18 +612,21 @@ fn clamp(window: &Range<usize>, counters: usize) -> Range<usize> {
 
 /// What a process is doing, as far as reading its counters goes.
 enum Activity {
-    /// Blocked reading its standard input, or polling.
+    /// Blocked reading its standard input, or polling, or writing a pipe that
+    /// only the worker drains: it runs nothing until the worker acts.
     Waiting,
     /// Running, or blocked in something else.
     Busy,
-    /// Exited.
+    /// Exited, or its pid is another process's now.
     Gone,
     /// It cannot be seen, and why.
     Unknown(String),
 }
 
-/// The system calls a process waiting for its next request blocks in: a read
-/// of its standard input (descriptor 0), or a poll of any.
+/// Whether the system call in `/proc/<pid>/syscall` is one a process waits
+/// for the worker in: a read of its standard input (descriptor 0), a poll
+/// of anything, or a write to its standard output or error (which blocks
+/// only on a full pipe).
 fn waiting(call: &str) -> bool {
     let mut words = call.split_whitespace();
     let Some(Ok(number)) = words.next().map(str::parse::<libc::c_long>) else {
@@ -591,6 +635,7 @@ fn waiting(call: &str) -> bool {
     let first = words.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
     let reads =
         [libc::SYS_read, libc::SYS_readv, libc::SYS_pread64, libc::SYS_preadv, libc::SYS_recvfrom];
+    let writes = [libc::SYS_write, libc::SYS_writev];
     #[cfg(target_arch = "x86_64")]
     let polls: &[libc::c_long] = &[
         libc::SYS_ppoll,
@@ -604,29 +649,37 @@ fn waiting(call: &str) -> bool {
     #[cfg(not(target_arch = "x86_64"))]
     let polls: &[libc::c_long] =
         &[libc::SYS_ppoll, libc::SYS_pselect6, libc::SYS_epoll_pwait, libc::SYS_epoll_pwait2];
-    (reads.contains(&number) && first == Some(0)) || polls.contains(&number)
+    (reads.contains(&number) && first == Some(0))
+        || (writes.contains(&number) && matches!(first, Some(1 | 2)))
+        || polls.contains(&number)
 }
 
-/// What process `pid` is doing, from `/proc/<pid>/syscall`.
-fn activity(pid: u32) -> Activity {
+/// What process `pid` is doing, from `/proc/<pid>/stat` and
+/// `/proc/<pid>/syscall`. `start_time` is when the process was first seen
+/// to start: a process with another start time holds a reused pid.
+fn activity(pid: u32, start_time: &mut Option<u64>) -> Activity {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return Activity::Gone;
+    };
+    // The fields after the command name: the state is the 3rd, the start
+    // time the 22nd.
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.split_whitespace().collect())
+        .unwrap_or_default();
+    if matches!(fields.first(), Some(&("Z" | "X")) | None) {
+        return Activity::Gone;
+    }
+    let started = fields.get(19).and_then(|t| t.parse::<u64>().ok());
+    match (*start_time, started) {
+        (Some(known), Some(now)) if known != now => return Activity::Gone,
+        (None, Some(now)) => *start_time = Some(now),
+        _ => {},
+    }
     match std::fs::read_to_string(format!("/proc/{pid}/syscall")) {
         Ok(call) if waiting(&call) => Activity::Waiting,
         Ok(_) => Activity::Busy,
-        Err(e) => {
-            // A zombie's system call cannot be read either.
-            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Err(_) => Activity::Gone,
-                Ok(stat) => {
-                    let state =
-                        stat.rsplit_once(')').and_then(|(_, rest)| rest.trim().chars().next());
-                    if matches!(state, Some('Z' | 'X')) {
-                        Activity::Gone
-                    } else {
-                        Activity::Unknown(format!("/proc/{pid}/syscall: {e}"))
-                    }
-                },
-            }
-        },
+        Err(e) => Activity::Unknown(format!("/proc/{pid}/syscall: {e}")),
     }
 }
 
@@ -771,7 +824,16 @@ impl CoverageSource for LlvmChild {
 
     fn health(&self) -> Vec<String> {
         let state = self.lock();
-        state.refused.iter().chain(&state.model_notes).chain(&state.notes).cloned().collect()
+        // Not waiting for processes to be idle is said in every run.
+        let unwatched = state.unwatched.iter().filter(|why| !state.notes.contains(why));
+        state
+            .refused
+            .iter()
+            .chain(&state.model_notes)
+            .chain(unwatched)
+            .chain(&state.notes)
+            .cloned()
+            .collect()
     }
 }
 
@@ -1159,6 +1221,48 @@ mod tests {
         assert_eq!(retried, alone);
     }
 
+    /// An input of two requests, with a fresh process for each, has the coverage of
+    /// both: the first process's is read at its reply, before it is replaced.
+    #[test]
+    fn an_input_keeps_every_request_when_processes_are_replaced() {
+        let Some(child) = child() else {
+            return;
+        };
+        let (mut warm, source) = spawn(child, Restart::AfterWorkerFailure);
+        let model = source.model();
+        let single = cases(&mut warm, &*source, &["12", "zzz"]);
+        let mut expected = lines(&model, &single[0], "classify::classify");
+        for (line, n) in lines(&model, &single[1], "classify::classify") {
+            *expected.entry(line).or_insert(0) += n;
+        }
+        let (mut fresh, source) = spawn(child, Restart::EveryCase);
+        source.begin_case();
+        fresh.call_line(&request("12")).unwrap();
+        fresh.call_line(&request("zzz")).unwrap();
+        let CaseCoverage::Hits(both) = source.end_case() else { panic!("missing") };
+        assert_eq!(fresh.stats().spawns, 2);
+        assert_eq!(lines(&model, &both, "classify::classify"), expected);
+    }
+
+    /// A worker that takes longer to start than a second or two (a wrapper that
+    /// sleeps, then `exec`s the child) is waited for, up to its startup timeout.
+    #[test]
+    fn a_slow_starting_worker_is_waited_for() {
+        let Some(child) = child() else {
+            return;
+        };
+        let spec = WorkerSpec::new("/bin/sh")
+            .args(["-c".into(), "sleep 2.5; exec \"$0\"".into(), child.as_os_str().to_owned()])
+            .llvm_coverage(child)
+            .state_dir(None);
+        let mut worker = Worker::spawn(spec).unwrap_or_else(|f| panic!("{f}"));
+        let source = worker.coverage_source().0;
+        source.start_run();
+        let delta = cases(&mut worker, &*source, &["zzz"]).remove(0);
+        assert!(!delta.is_empty());
+        assert!(source.health().is_empty(), "{:?}", source.health());
+    }
+
     /// A process whose profile can no longer be read makes the inputs it serves
     /// missing, and no other: not those a fresh process serves after it.
     #[test]
@@ -1194,7 +1298,8 @@ mod tests {
     #[test]
     fn a_profile_that_cannot_be_read_makes_inputs_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let source = LlvmChild::new(dir.path().join("no-such-binary")).unwrap();
+        let source =
+            LlvmChild::new(dir.path().join("no-such-binary"), Duration::from_secs(2)).unwrap();
         let mut bytes = vec![0u8; 19 * 8];
         bytes[..8].copy_from_slice(&0xff6c_7072_6f66_7281u64.to_le_bytes());
         bytes[8] = 12;
@@ -1212,7 +1317,8 @@ mod tests {
         // A link where the profile should be is not followed.
         source.starting();
         std::os::unix::fs::symlink("/etc/passwd", source.path_of(2)).unwrap();
-        let other = LlvmChild::new(dir.path().join("no-such-binary")).unwrap();
+        let other =
+            LlvmChild::new(dir.path().join("no-such-binary"), Duration::from_secs(2)).unwrap();
         std::fs::rename(source.path_of(2), other.path_of(2)).unwrap();
         other.started(2);
         other.start_run();
