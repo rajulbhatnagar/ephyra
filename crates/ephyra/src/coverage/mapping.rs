@@ -55,27 +55,51 @@ impl Mapping {
 /// mapping sections or they cannot be parsed.
 pub(crate) fn read_current_exe() -> Result<Mapping, String> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?;
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let file = object::File::parse(&*bytes).map_err(|e| e.to_string())?;
-    let mut covmap = None;
-    let mut covfun = None;
-    for section in file.sections() {
-        let name = section.name().unwrap_or("");
-        let is_map = name.ends_with("llvm_covmap") || name.starts_with(".lcovmap");
-        let is_fun = name.ends_with("llvm_covfun") || name.starts_with(".lcovfun");
-        if is_map || is_fun {
-            let data = section.data().map_err(|e| e.to_string())?.to_vec();
-            if is_map {
-                covmap = Some(data);
-            } else {
-                covfun = Some(data);
-            }
-        }
-    }
-    match (covmap, covfun) {
+    let sections = read_binary(&path)?;
+    match (sections.covmap, sections.covfun) {
         (Some(map), Some(fun)) => parse(&map, &fun),
         _ => Err("no coverage mapping sections".to_string()),
     }
+}
+
+/// The largest section read from a binary, in bytes.
+const MAX_SECTION: u64 = 1 << 30;
+
+/// The coverage sections of a binary, when it has them.
+#[derive(Debug, Default)]
+pub(crate) struct Sections {
+    pub covmap: Option<Vec<u8>>,
+    pub covfun: Option<Vec<u8>>,
+    /// The profile names (`__llvm_prf_names`).
+    pub names: Option<Vec<u8>>,
+}
+
+/// Read the coverage mapping and profile names sections of the binary at
+/// `path`, and nothing else of it: only those sections are read from the
+/// file, each up to [`MAX_SECTION`] bytes.
+pub(crate) fn read_binary(path: &std::path::Path) -> Result<Sections, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let cache = object::ReadCache::new(file);
+    let binary =
+        object::File::parse(&cache).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut sections = Sections::default();
+    for section in binary.sections() {
+        let name = section.name().unwrap_or("");
+        let slot = if name.ends_with("llvm_covmap") || name.starts_with(".lcovmap") {
+            &mut sections.covmap
+        } else if name.ends_with("llvm_covfun") || name.starts_with(".lcovfun") {
+            &mut sections.covfun
+        } else if name.ends_with("llvm_prf_names") || name.starts_with(".lprfn") {
+            &mut sections.names
+        } else {
+            continue;
+        };
+        if section.size() > MAX_SECTION {
+            return Err(format!("{}: section {name} has {} bytes", path.display(), section.size()));
+        }
+        *slot = Some(section.data().map_err(|e| e.to_string())?.to_vec());
+    }
+    Ok(sections)
 }
 
 /// The largest filenames table inflated, in bytes.
