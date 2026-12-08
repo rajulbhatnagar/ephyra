@@ -535,7 +535,7 @@ impl ProbeTable {
                 );
             }
             // Of two classes of one name, the first MapGen wrote (the JVM loads the first on
-            // the classpath, unless MapGen skipped it).
+            // the classpath; a name with a copy MapGen skipped is located nowhere, below).
             table.by_name.entry(name.to_string()).or_insert(id);
             table.classes.insert(
                 id,
@@ -548,15 +548,25 @@ impl ProbeTable {
                 },
             );
         }
-        if let Some(skipped) = output.get("skipped").and_then(Value::as_array)
+        let skipped = output.get("skipped").and_then(Value::as_array);
+        for entry in skipped.into_iter().flatten() {
+            // Which copy the JVM loads is unknown, so a frame there is located nowhere.
+            if let Some(name) =
+                entry.get(0).and_then(Value::as_str).and_then(|e| e.strip_suffix(".class"))
+            {
+                table.by_name.remove(name);
+            }
+        }
+        if let Some(skipped) = skipped
             && let Some(first) = skipped.first()
         {
             let first = first.get(0).and_then(Value::as_str).unwrap_or("?");
             table.notes.push(format!(
-                "{} class file{} matching the includes could not be read by MapGen (the first: \
-                 {}), and {} not tracked",
+                "{} class file{} or classpath entr{} matching the includes could not be read by \
+                 MapGen (the first: {}), and {} not tracked",
                 skipped.len(),
                 if skipped.len() == 1 { "" } else { "s" },
+                if skipped.len() == 1 { "y" } else { "ies" },
                 super::wire::clean(first, 256),
                 if skipped.len() == 1 { "is" } else { "are" }
             ));
@@ -949,6 +959,15 @@ mod tests {
         let trace = json!({"trace": [["jdk.internal.X", 3], ["Target", -1], ["Target", 12], ["Harness", 1]]});
         let out = table.translate(Some(&trace));
         assert_eq!(out.ephyra["at"], json!({"file": "src/Target.java", "line": 12}));
+        // A class with a copy MapGen could not read: which one ran is unknown, so the next
+        // frame is where.
+        let mut skipped = spike_table();
+        skipped["skipped"] = json!([["Target.class", "java.io.IOException"]]);
+        let table = ProbeTable::from_mapgen(&skipped, |rel| format!("src/{rel}")).unwrap();
+        assert_eq!(
+            table.translate(Some(&trace)).ephyra["at"],
+            json!({"file": "src/Harness.java", "line": 1})
+        );
     }
 
     /// A fresh worker process is announced the table again, and its numbering is the

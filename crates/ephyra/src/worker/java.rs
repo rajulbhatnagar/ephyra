@@ -276,7 +276,7 @@ impl WorkerSpec {
 }
 
 /// Build the probe table of a Java spec before its worker starts: run `MapGen` once,
-/// with the worker's working directory, environment and time limits. Adds the source
+/// with the worker's working directory and environment, within `table_timeout`. Adds the source
 /// directories to the spec's source roots. `cwd` is the worker's (absolute).
 pub(super) fn prepare(
     spec: &mut WorkerSpec,

@@ -32,18 +32,24 @@ public class MapGen {
         StringBuilder classes = new StringBuilder(), skipped = new StringBuilder();
         for (int i = 3; i < args.length; i++) {
             Path root = Paths.get(args[i]);
-            ZipFile zip = Files.isDirectory(root) ? null : new ZipFile(root.toFile());
             TreeMap<String, Object> found = new TreeMap<>(); // name -> its path or zip entry
-            if (zip == null) {
-                try (var walk = Files.walk(root)) {
-                    for (Path p : (Iterable<Path>) walk::iterator) {
-                        String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
-                        if (covered(rel, includes, excludes)) found.put(rel, p);
+            ZipFile zip = null;
+            try { // a root that cannot be listed is skipped, as the JVM skips it
+                if (Files.isDirectory(root)) {
+                    try (var walk = Files.walk(root, FileVisitOption.FOLLOW_LINKS)) { // as the JVM follows them
+                        for (Path p : (Iterable<Path>) walk::iterator) {
+                            String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
+                            if (covered(rel, includes, excludes)) found.put(rel, p);
+                        }
                     }
+                } else {
+                    zip = new ZipFile(root.toFile());
+                    for (var e : Collections.list(zip.entries()))
+                        if (!e.getName().startsWith("META-INF/") && covered(e.getName(), includes, excludes)) found.put(e.getName(), e);
                 }
-            } else {
-                for (var e : Collections.list(zip.entries()))
-                    if (!e.getName().startsWith("META-INF/") && covered(e.getName(), includes, excludes)) found.put(e.getName(), e);
+            } catch (IOException | UncheckedIOException e) {
+                found.clear();
+                skipped.append(skipped.length() > 0 ? "," : "").append('[').append(q(args[i])).append(',').append(q(String.valueOf(e))).append(']');
             }
             for (var c : found.entrySet()) {
                 try { // what cannot be read or instrumented is skipped, as the agent skips it
@@ -62,19 +68,21 @@ public class MapGen {
     }
 
     // The handler EphyraWorker calls must be there, on the worker's classpath (not MapGen's
-    // tools): a public class with public static String handle(String), declared by a public
-    // class. Its static initializer is not run here.
+    // tools): public static String handle(String), which a class outside its package can
+    // call, as EphyraWorker does. Its static initializer is not run here.
     static void handler(String name, String[] classpath) {
+        Method m = null;
         try {
             URL[] urls = new URL[classpath.length];
             for (int i = 0; i < classpath.length; i++) urls[i] = Paths.get(classpath[i]).toUri().toURL();
-            Class<?> c = Class.forName(name, false, new URLClassLoader(urls, ClassLoader.getPlatformClassLoader()));
-            Method m = c.getMethod("handle", String.class);
-            if (Modifier.isPublic(c.getModifiers()) && Modifier.isPublic(m.getDeclaringClass().getModifiers()) && Modifier.isStatic(m.getModifiers()) && m.getReturnType() == String.class) return;
+            m = Class.forName(name, false, new URLClassLoader(urls, ClassLoader.getPlatformClassLoader())).getMethod("handle", String.class);
         } catch (ClassNotFoundException | NoSuchMethodException | LinkageError | java.net.MalformedURLException e) {
             fail("the handler " + name + ": " + e);
         }
-        fail("the handler " + name + " must be a public class with public static String handle(String)");
+        if (!Modifier.isStatic(m.getModifiers()) || m.getReturnType() != String.class)
+            fail("the handler " + name + " must have public static String handle(String)");
+        if (!m.canAccess(null)) // the class-file access of the class and of its declarer
+            fail("the handler " + name + ": its handle, declared by " + m.getDeclaringClass().getName() + ", cannot be called from outside its package");
     }
 
     static void fail(String why) {

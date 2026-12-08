@@ -105,6 +105,23 @@ public class Broken {
     public static String handle(String input) { return input; }
 }
 ";
+/// A handler whose static initializer throws an `Error`, which the JVM passes on as it
+/// is (not in an `ExceptionInInitializerError`).
+const ASSERTS: &str = "\
+package demo;
+public class Asserts {
+    static { if (Boolean.parseBoolean(\"true\")) throw new AssertionError(\"bad config\"); }
+    public static String handle(String input) { return input; }
+}
+";
+/// A handler in a protected nested class, which the worker can call (its class file says
+/// public).
+const OUTER: &str = "\
+package demo;
+public class Outer {
+    protected static class H { public static String handle(String input) { return input; } }
+}
+";
 const BASE: &str =
     "package demo;\nclass Base { public static String handle(String input) { return input; } }\n";
 const INHERITS: &str = "package demo;\npublic class Inherits extends Base {}\n";
@@ -183,6 +200,8 @@ fn setup(dir: &Path, jars: &Jars) {
     std::fs::write(dir.join("src/demo/Shade.java"), SHADE).unwrap();
     std::fs::write(dir.join("src/demo/Broken.java"), BROKEN).unwrap();
     std::fs::write(dir.join("src/demo/Base.java"), BASE).unwrap();
+    std::fs::write(dir.join("src/demo/Asserts.java"), ASSERTS).unwrap();
+    std::fs::write(dir.join("src/demo/Outer.java"), OUTER).unwrap();
     std::fs::write(dir.join("src/demo/Inherits.java"), INHERITS).unwrap();
     std::fs::write(dir.join("src/.env"), "SECRET=1\n").unwrap();
     javac(
@@ -196,6 +215,8 @@ fn setup(dir: &Path, jars: &Jars) {
             "src/demo/Broken.java",
             "src/demo/Base.java",
             "src/demo/Inherits.java",
+            "src/demo/Asserts.java",
+            "src/demo/Outer.java",
         ],
         dir,
     );
@@ -364,7 +385,7 @@ fn a_wrong_setup_fails_the_spawn() {
     let cases = [
         ("demo.Missing", "classes", "the handler demo.Missing"),
         ("demo.Target", "classes", "the handler demo.Target"),
-        ("demo.Inherits", "classes", "the handler demo.Inherits must be a public class"),
+        ("demo.Inherits", "classes", "declared by demo.Base, cannot be called from outside"),
         ("demo.Harness", "nowhere", "the classpath entry nowhere is not a directory or a file"),
     ];
     for (handler, classes, why) in cases {
@@ -385,12 +406,69 @@ fn a_failing_static_initializer_is_every_request_s_exception() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     setup(dir, &jars);
+    let cases = [
+        ("demo.Broken", "java.lang.NumberFormatException"),
+        ("demo.Asserts", "java.lang.AssertionError"),
+    ];
+    for (handler, exception) in cases {
+        let mut worker =
+            Worker::spawn(java(&jars, handler, "classes").cwd(dir)).unwrap_or_else(|f| f.fail());
+        let outputs: Vec<Value> =
+            (0..3).map(|i| worker.call(&i).unwrap_or_else(|f| f.fail())).collect();
+        assert_eq!(outputs[0]["exception"], exception, "{outputs:?}");
+        assert!(outputs.iter().all(|o| *o == outputs[0]), "{outputs:?}");
+        assert_eq!(worker.stats().spawns, 1, "{:?}", worker.warnings());
+        assert!(worker.warnings().is_empty(), "{:?}", worker.warnings());
+    }
+    // A handler the worker can call, though its source says protected.
     let mut worker =
-        Worker::spawn(java(&jars, "demo.Broken", "classes").cwd(dir)).unwrap_or_else(|f| f.fail());
-    let outputs: Vec<Value> =
-        (0..3).map(|i| worker.call(&i).unwrap_or_else(|f| f.fail())).collect();
-    assert_eq!(outputs[0]["exception"], "java.lang.NumberFormatException", "{outputs:?}");
-    assert!(outputs.iter().all(|o| *o == outputs[0]), "{outputs:?}");
-    assert_eq!(worker.stats().spawns, 1, "{:?}", worker.warnings());
-    assert!(worker.warnings().is_empty(), "{:?}", worker.warnings());
+        Worker::spawn(java(&jars, "demo.Outer$H", "classes").cwd(dir)).unwrap_or_else(|f| f.fail());
+    assert_eq!(worker.call::<_, Value>(&7).unwrap_or_else(|f| f.fail()), 7);
+}
+
+/// A classpath directory reached through a symlink is read, as the JVM reads it, and an
+/// entry that is no jar is skipped with a note, as the JVM skips it.
+#[test]
+fn a_linked_directory_is_read_and_a_file_that_is_no_jar_skipped() {
+    let Some(jars) = ready() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    setup(dir, &jars);
+    std::os::unix::fs::symlink(dir.join("classes"), dir.join("linked")).unwrap();
+    std::fs::write(dir.join("junk.jar"), "not a zip").unwrap();
+    let java = Java::new("demo.Harness", &jars.agent, "demo.*")
+        .classpath(["linked", "junk.jar", "glue"])
+        .tools(jars.tools.iter().cloned())
+        .sources(["src"]);
+    let spec = WorkerSpec::java(java).env(Env::clear()).state_dir(None).cwd(dir);
+    let worker = Arc::new(Mutex::new(Worker::spawn(spec).unwrap_or_else(|f| f.fail())));
+    let source = worker.lock().unwrap().coverage_source();
+    let mut config = Config::default()
+        .seed(1)
+        .tests(1)
+        .no_regressions()
+        .name("java_linked")
+        .coverage_source(source);
+    config.coverage.targets_file = None;
+    config.coverage.targets =
+        (1..=16).map(|l| CoverageTarget::new("demo/Target.java", l..=l)).collect();
+    let report = check(&config, gens::constant("12".to_string()), move |s: String| {
+        let out: Value = worker.lock().unwrap().call(&s).unwrap_or_else(|f| f.fail());
+        assert!(out.is_string(), "{out}");
+    });
+    let text = report.to_string();
+    let coverage = report.coverage.as_ref().unwrap();
+    assert_eq!(coverage.missing, Some(0), "{text}");
+    let hit: Vec<u32> =
+        coverage.targets.iter().filter(|t| t.hits > 0).map(|t| t.target.begin_line).collect();
+    assert_eq!(hit, [4, 5], "{text}");
+    let notes: Vec<&str> = report
+        .health
+        .iter()
+        .filter(|w| w.kind == "coverage_source")
+        .map(|w| w.message.as_str())
+        .collect();
+    assert!(notes.len() == 1 && notes[0].contains("(the first: junk.jar)"), "{notes:?}");
 }

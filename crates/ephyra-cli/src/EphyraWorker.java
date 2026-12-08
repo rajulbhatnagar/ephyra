@@ -34,8 +34,12 @@ public class EphyraWorker {
                     output = String.valueOf(handle.invoke(null, input)).replace('\n', ' ').replace('\r', ' ');
                 } catch (InvocationTargetException e) {
                     t = e.getCause();
-                } catch (LinkageError e) { // its static initializer, or a class it needs, failed
-                    t = broken = e.getCause() == null ? e : e.getCause();
+                } catch (Error e) {
+                    // Thrown by invoke itself, not by handle: the handler's static initializer
+                    // failed (an Error as it is, anything else in ExceptionInInitializerError),
+                    // and the class stays unusable, so this is every later request's exception.
+                    // A class handle uses that fails comes through InvocationTargetException.
+                    t = broken = e; // its root cause is answered, as below
                 }
             }
             if (t != null) {
