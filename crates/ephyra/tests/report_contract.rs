@@ -443,3 +443,518 @@ fn what_a_report_says_is_true() {
         }
     }
 }
+
+/// What a report says about coverage from a [coverage source](ephyra::coverage::source)
+/// is true.
+///
+/// Each case is a scripted worker, faked in this process, that feeds the generic wire
+/// format to a real [`WireCoverage`](ephyra::coverage::wire::WireCoverage): a table of
+/// functions announced at its first reply or only when first hit (so the model grows
+/// during the run), the lines each value of `0..16` runs with their counts, values
+/// whose coverage is lost (the worker "timed out"), values that fail, with or without
+/// counts, and in novelty-only mode (each line reported once). A watcher between the
+/// runner and the source records which calls the runner bracketed as inputs, so the
+/// expected report is computed from what the fake worker sent, and nothing else:
+///
+/// 9. the summary's inputs, missing inputs, functions and counters (reached and in
+///    total), never-reached functions and novel inputs are those of the inputs, and the
+///    calls the runner did not bracket (its rerun of a failing input) count as reached
+///    but credit no input: **coverage from unbracketed calls is credited to the run,
+///    never to a case**;
+/// 10. each target's hits, first hit, entering inputs and "reached outside the inputs"
+///     are what the inputs did;
+/// 11. the grid's JSON gives every line the inputs and executions that reached it,
+///     marks lines reached only outside the inputs, embeds no file contents (no reader
+///     is installed), and names the source;
+/// 12. the `coverage source:` and `missing coverage:` lines and the JSON fields say what
+///     the source is, and fault localization is reported exactly when the run failed and
+///     the source is not novelty-only (and said to be unavailable when it is).
+#[cfg(feature = "coverage-model")]
+mod source {
+    use std::{
+        collections::{
+            BTreeMap,
+            BTreeSet,
+        },
+        sync::{
+            Arc,
+            Mutex,
+        },
+    };
+
+    use {
+        ephyra::{
+            Config,
+            Source,
+            Status,
+            check,
+            config::{
+                CoverageTarget,
+                SourceHandle,
+            },
+            coverage::{
+                CaseCoverage,
+                CoverageSource,
+                Delta,
+                Model,
+                SourceInfo,
+                wire::WireCoverage,
+            },
+            gens,
+        },
+        serde_json::{
+            Value,
+            json,
+        },
+    };
+
+    const VALUES: usize = 16;
+    const FILES: [&str; 3] = ["/w/app/alpha.py", "/w/app/beta.py", "rel/gamma.py"];
+
+    #[derive(Clone, Debug)]
+    struct Function {
+        file: usize,
+        name: String,
+        lines: Vec<u32>,
+        /// Announced in the first reply, else when first hit.
+        at_start: bool,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Script {
+        seed: u64,
+        tests: u64,
+        functions: Vec<Function>,
+        /// Per value: the (function, line index, count) it runs.
+        runs: Vec<Vec<(usize, usize, u64)>>,
+        fails: Vec<bool>,
+        lost: Vec<bool>,
+        counts: bool,
+        novelty: bool,
+        locate: bool,
+        target: Option<CoverageTarget>,
+    }
+
+    fn draw(g: &mut Source) -> Script {
+        let n = g.int(0usize..=5);
+        let mut next_line = [1u32; 3];
+        let functions: Vec<Function> = (0..n)
+            .map(|i| {
+                let file = g.int(0usize..3);
+                let len = g.int(1u32..=4);
+                let lines = (next_line[file]..next_line[file] + len).collect();
+                next_line[file] += len + g.int(0u32..3);
+                Function { file, name: format!("m::f{i}"), lines, at_start: g.bool() }
+            })
+            .collect();
+        let counts = g.bool();
+        let runs = (0..VALUES)
+            .map(|_| {
+                let mut run = Vec::new();
+                for (fi, f) in functions.iter().enumerate() {
+                    if g.int(0u8..3) == 0 {
+                        continue;
+                    }
+                    for li in 0..f.lines.len() {
+                        if g.bool() {
+                            run.push((fi, li, [1, 2, 5, 40, u64::MAX][g.int(0usize..5)]));
+                        }
+                    }
+                }
+                run
+            })
+            .collect();
+        let target = match g.int(0u8..4) {
+            0 => None,
+            1 => Some(CoverageTarget::new("nowhere.py", 1..=3)),
+            _ => {
+                let file = FILES[g.int(0usize..3)];
+                let line = g.int(1u32..=12);
+                Some(CoverageTarget::new(file, line..=line + g.int(0u32..2)))
+            },
+        };
+        Script {
+            seed: g.int(..),
+            tests: g.int(5u64..=40),
+            functions,
+            runs,
+            fails: (0..VALUES).map(|_| g.int(0u8..6) == 0).collect(),
+            lost: (0..VALUES).map(|_| g.int(0u8..5) == 0).collect(),
+            counts,
+            novelty: g.int(0u8..3) == 0,
+            locate: g.bool(),
+            target,
+        }
+    }
+
+    /// One call the fake worker answered: the counters (function, line index) and
+    /// counts it sent, whether its coverage was lost, and whether the runner had
+    /// bracketed it as an input.
+    #[derive(Clone, Debug)]
+    struct Call {
+        sent: Vec<(usize, usize, u64)>,
+        lost: bool,
+        bracketed: bool,
+    }
+
+    /// The fake worker: it numbers its counters in the order it announces functions.
+    struct Fake {
+        script: Script,
+        wire: Arc<WireCoverage>,
+        replied: bool,
+        files_sent: Vec<usize>,
+        offset: BTreeMap<usize, usize>,
+        next: usize,
+        reported: BTreeSet<(usize, usize)>,
+        calls: Vec<Call>,
+        open: Arc<Mutex<bool>>,
+    }
+
+    impl Fake {
+        fn announce(&mut self, fi: usize, files: &mut Vec<Value>, table: &mut Vec<Value>) {
+            if self.offset.contains_key(&fi) {
+                return;
+            }
+            let f = &self.script.functions[fi];
+            let file_id = match self.files_sent.iter().position(|&x| x == f.file) {
+                Some(id) => id,
+                None => {
+                    self.files_sent.push(f.file);
+                    files.push(json!(FILES[f.file]));
+                    self.files_sent.len() - 1
+                },
+            };
+            table.push(json!([file_id, f.name, f.lines]));
+            self.offset.insert(fi, self.next);
+            self.next += f.lines.len();
+        }
+
+        fn call(&mut self, x: usize) -> bool {
+            let (mut files, mut table, mut hits) = (Vec::new(), Vec::new(), Vec::new());
+            let mut cov = serde_json::Map::new();
+            if !self.replied {
+                self.replied = true;
+                cov.insert(
+                    "source".into(),
+                    json!({"name": "fake (lines)", "counts": self.script.counts, "novelty": self.script.novelty}),
+                );
+                for fi in 0..self.script.functions.len() {
+                    if self.script.functions[fi].at_start {
+                        self.announce(fi, &mut files, &mut table);
+                    }
+                }
+            }
+            let mut sent = Vec::new();
+            for &(fi, li, count) in &self.script.runs[x].clone() {
+                if self.script.novelty && !self.reported.insert((fi, li)) {
+                    continue;
+                }
+                self.announce(fi, &mut files, &mut table);
+                hits.push(json!([self.offset[&fi] + li, count]));
+                sent.push((fi, li, count));
+            }
+            cov.insert("files".into(), json!(files));
+            cov.insert("t".into(), json!(table));
+            cov.insert("h".into(), json!(hits));
+            self.wire.reply(Some(&json!({"cov": cov})));
+            let lost = self.script.lost[x];
+            if lost {
+                self.wire.failed("the fake worker timed out");
+            }
+            let bracketed = *self.open.lock().unwrap();
+            self.calls.push(Call { sent, lost, bracketed });
+            !self.script.fails[x]
+        }
+    }
+
+    /// Between the runner and the wire source: says whether an input is open.
+    struct Watcher {
+        wire: Arc<WireCoverage>,
+        open: Arc<Mutex<bool>>,
+    }
+
+    impl CoverageSource for Watcher {
+        fn info(&self) -> SourceInfo {
+            self.wire.info()
+        }
+
+        fn model(&self) -> Arc<Model> {
+            self.wire.model()
+        }
+
+        fn start_run(&self) {
+            self.wire.start_run()
+        }
+
+        fn begin_case(&self) -> Delta {
+            *self.open.lock().unwrap() = true;
+            self.wire.begin_case()
+        }
+
+        fn end_case(&self) -> CaseCoverage {
+            *self.open.lock().unwrap() = false;
+            self.wire.end_case()
+        }
+
+        fn end_run(&self) -> Delta {
+            self.wire.end_run()
+        }
+
+        fn failure_location(&self) -> Option<(String, u32)> {
+            self.wire.failure_location()
+        }
+    }
+
+    /// AFL's hit-count classes, as the docs give them.
+    fn bucket(count: u64) -> u8 {
+        match count {
+            0 => 0,
+            1..=3 => count as u8,
+            4..=7 => 4,
+            8..=15 => 5,
+            16..=31 => 6,
+            32..=127 => 7,
+            _ => 8,
+        }
+    }
+
+    fn check_case(script: &Script, dir: &std::path::Path) -> Result<(), String> {
+        let wire = Arc::new(WireCoverage::new());
+        let open = Arc::new(Mutex::new(false));
+        let watcher = Watcher { wire: Arc::clone(&wire), open: Arc::clone(&open) };
+        let mut config = Config::default()
+            .seed(script.seed)
+            .tests(script.tests)
+            .no_regressions()
+            .name("source_case")
+            .coverage_source(SourceHandle::new(Arc::new(watcher)));
+        config.coverage.targets_file = None;
+        config.coverage.targets = script.target.iter().cloned().collect();
+        config.coverage.html = Some(dir.to_path_buf());
+        config.locate.enabled = script.locate;
+        let fake = Arc::new(Mutex::new(Fake {
+            script: script.clone(),
+            wire,
+            replied: false,
+            files_sent: Vec::new(),
+            offset: BTreeMap::new(),
+            next: 0,
+            reported: BTreeSet::new(),
+            calls: Vec::new(),
+            open,
+        }));
+        let report = {
+            let fake = Arc::clone(&fake);
+            check(&config, gens::int(0usize..VALUES), move |x| fake.lock().unwrap().call(x))
+        };
+        let fake = fake.lock().unwrap();
+        let functions = &script.functions;
+        let announced: BTreeSet<usize> = fake.offset.keys().copied().collect();
+        let line = |fi: usize, li: usize| (FILES[functions[fi].file], functions[fi].lines[li]);
+        // What the inputs did, and what calls outside them reached.
+        let inputs: Vec<&Call> = fake.calls.iter().filter(|c| c.bracketed && !c.lost).collect();
+        let missing = fake.calls.iter().filter(|c| c.bracketed && c.lost).count() as u64;
+        let mut by_line: BTreeMap<(&str, u32), (u64, u64)> = BTreeMap::new();
+        let mut outside: BTreeSet<(&str, u32)> = BTreeSet::new();
+        for call in &fake.calls {
+            if !call.bracketed {
+                outside.extend(call.sent.iter().map(|&(fi, li, _)| line(fi, li)));
+            }
+        }
+        let mut novel = 0;
+        let mut classes: BTreeMap<(usize, usize), u8> = BTreeMap::new();
+        for call in &inputs {
+            let mut new = false;
+            for &(fi, li, count) in &call.sent {
+                let count = if script.counts { count } else { 1 };
+                let entry = by_line.entry(line(fi, li)).or_default();
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(count);
+                let class = classes.entry((fi, li)).or_default();
+                if bucket(count) > *class {
+                    *class = bucket(count);
+                    new = true;
+                }
+            }
+            novel += u64::from(new);
+        }
+        let reached = |l: (&str, u32)| by_line.contains_key(&l) || outside.contains(&l);
+        let fn_reached = |fi: usize| (0..functions[fi].lines.len()).any(|li| reached(line(fi, li)));
+
+        let text = report.to_string();
+        let coverage = report.coverage.as_ref().ok_or("no coverage summary")?;
+        // 9
+        let total: usize = announced.iter().map(|&fi| functions[fi].lines.len()).sum();
+        let hit = announced
+            .iter()
+            .flat_map(|&fi| (0..functions[fi].lines.len()).map(move |li| (fi, li)))
+            .filter(|&(fi, li)| reached(line(fi, li)))
+            .count();
+        let reached_fns = announced.iter().filter(|&&fi| fn_reached(fi)).count();
+        let unreached: Vec<String> = announced
+            .iter()
+            .filter(|&&fi| !fn_reached(fi))
+            .map(|&fi| functions[fi].name.clone())
+            .collect();
+        let got = (
+            coverage.inputs,
+            coverage.missing,
+            coverage.functions_total,
+            coverage.functions_reached,
+            coverage.counters_total,
+            coverage.counters_hit,
+            coverage.novel_inputs,
+        );
+        let want =
+            (inputs.len() as u64, Some(missing), announced.len(), reached_fns, total, hit, novel);
+        if got != want || coverage.unreached != unreached {
+            return Err(format!(
+                "summary (inputs, missing, functions, reached, counters, hit, novel) {got:?} \
+                 unreached {:?}, but the inputs say {want:?} unreached {unreached:?}",
+                coverage.unreached
+            ));
+        }
+        // 10
+        if let Some(target) = &script.target {
+            let outcome = coverage.targets.first().ok_or("no target outcome")?;
+            // In the model's order: the order the worker announced them in.
+            let mut owners: Vec<usize> = announced
+                .iter()
+                .copied()
+                .filter(|&fi| {
+                    FILES[functions[fi].file] == target.file
+                        && functions[fi]
+                            .lines
+                            .iter()
+                            .any(|l| (target.begin_line..=target.end_line).contains(l))
+                })
+                .collect();
+            owners.sort_by_key(|fi| fake.offset[fi]);
+            let in_target = |fi: usize, li: usize| {
+                owners.contains(&fi)
+                    && (target.begin_line..=target.end_line).contains(&functions[fi].lines[li])
+            };
+            let hits: Vec<usize> = inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.sent.iter().any(|&(fi, li, _)| in_target(fi, li)))
+                .map(|(i, _)| i + 1)
+                .collect();
+            let entering = inputs
+                .iter()
+                .filter(|c| c.sent.iter().any(|&(fi, _, _)| owners.contains(&fi)))
+                .count();
+            let outside_hit = fake
+                .calls
+                .iter()
+                .any(|c| !c.bracketed && c.sent.iter().any(|&(fi, li, _)| in_target(fi, li)));
+            let names: Vec<String> = owners.iter().map(|&fi| functions[fi].name.clone()).collect();
+            let got = (
+                outcome.functions.clone(),
+                outcome.hits,
+                outcome.first_hit_at,
+                outcome.function_inputs,
+                outcome.outside,
+            );
+            let want = (
+                names,
+                hits.len() as u64,
+                hits.first().map(|&i| i as u64),
+                entering as u64,
+                outside_hit,
+            );
+            if got != want {
+                return Err(format!(
+                    "target {target}: (functions, hits, first, entering, outside) {got:?}, \
+                     but the inputs say {want:?}"
+                ));
+            }
+            if !text.contains(&format!("  target {target}: ")) {
+                return Err(format!("the text names no target {target}"));
+            }
+        }
+        // 11
+        let page = report.coverage_html.as_ref().ok_or("no grid written")?;
+        let html = std::fs::read_to_string(page).map_err(|e| e.to_string())?;
+        let data = html
+            .split("<script id=\"data\" type=\"application/json\">")
+            .nth(1)
+            .and_then(|rest| rest.split("</script>").next())
+            .ok_or("no data in the grid")?;
+        let data: Value = serde_json::from_str(data).map_err(|e| e.to_string())?;
+        if data["source"] != json!("fake (lines)")
+            || data["has_counts"] != json!(script.counts)
+            || data["novelty_only"] != json!(script.novelty)
+            || data["functions_reached"] != json!(reached_fns)
+        {
+            return Err(format!("the grid's facts are wrong: {}", data["source"]));
+        }
+        let mut seen = 0;
+        for file in data["files"].as_array().ok_or("no files")? {
+            if !file["source"].is_null() {
+                return Err(format!("the grid embedded {} with no reader", file["path"]));
+            }
+            let path = file["path"].as_str().ok_or("a file with no path")?;
+            for function in file["functions"].as_array().ok_or("no functions")? {
+                for row in function["lines"].as_array().ok_or("no lines")? {
+                    seen += 1;
+                    let l = (path, row[0].as_u64().ok_or("no line")? as u32);
+                    let (inputs, count) = by_line.get(&l).copied().unwrap_or((0, 0));
+                    let mut want = vec![json!(l.1), json!(inputs), json!(count)];
+                    if inputs == 0 && outside.contains(&l) {
+                        want.push(json!(1));
+                    }
+                    if *row != json!(want) {
+                        return Err(format!(
+                            "grid line {l:?} is {row}, but the inputs say {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        if seen != total {
+            return Err(format!("the grid shows {seen} lines of {total}"));
+        }
+        // 12
+        let said = format!(
+            "  coverage source: fake (lines){}{}\n  missing coverage: {missing} inputs\n",
+            if script.counts { "" } else { ", no counts" },
+            if script.novelty { ", novelty only" } else { "" }
+        );
+        let json: Value = serde_json::from_str(&report.to_json()).map_err(|e| e.to_string())?;
+        let fields = (
+            &json["coverage"]["source"],
+            &json["coverage"]["has_counts"],
+            &json["coverage"]["missing"],
+        );
+        if !text.contains(&said)
+            || fields != (&json!("fake (lines)"), &json!(script.counts), &json!(missing))
+        {
+            return Err(format!("the source is misreported: {fields:?}\n{text}"));
+        }
+        let failed = report.status == Status::Failed;
+        let unavailable = report.health.iter().any(|w| w.kind == "locate_unavailable");
+        let locatable = failed && script.locate && !script.novelty;
+        if report.locate.is_some() != locatable
+            || unavailable != (failed && script.locate && script.novelty)
+        {
+            return Err(format!(
+                "fault localization {:?} (unavailable: {unavailable}) for a run that failed: {failed}",
+                report.locate.as_ref().map(|l| l.suspects.len())
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn what_a_coverage_report_says_is_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = Source::new(61, 0);
+        for i in 0..150 {
+            let script = draw(&mut g);
+            if let Err(why) = check_case(&script, dir.path()) {
+                panic!("source case {i}: {why}\n{script:?}");
+            }
+        }
+    }
+}

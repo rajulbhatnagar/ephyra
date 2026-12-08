@@ -158,6 +158,8 @@ struct State {
     /// (file, name) to the functions of the table with that key: their lines and
     /// counters.
     interned: Interned,
+    /// The files the table took (it may not have functions of them yet).
+    files: std::collections::HashSet<String>,
     process: Process,
     info: SourceInfo,
     /// Hits since the last input began or ended, by table counter.
@@ -188,6 +190,7 @@ impl WireCoverage {
             limits,
             table: LineTable::new(),
             interned: HashMap::new(),
+            files: std::collections::HashSet::new(),
             process: Process::default(),
             info: SourceInfo::new("wire (lines)"),
             pending: BTreeMap::new(),
@@ -311,9 +314,10 @@ impl State {
                     return Err(format!("a file name longer than {MAX_PATH} bytes"));
                 }
                 let file = clean(file, MAX_PATH);
-                let known = self.interned.keys().any(|(f, _)| *f == file);
-                let room = known || self.table.files() < self.limits.files;
-                if !room {
+                let room = self.files.contains(&file) || self.files.len() < self.limits.files;
+                if room {
+                    self.files.insert(file.clone());
+                } else {
                     self.note_full();
                 }
                 self.process.files.push(room.then_some(file));
@@ -384,7 +388,7 @@ impl State {
                 "the coverage table is full ({} counters in {} files, limits {} and {}); code \
                  the worker reported after that is not tracked",
                 self.table.counters(),
-                self.table.files(),
+                self.files.len(),
                 self.limits.counters,
                 self.limits.files
             ));
