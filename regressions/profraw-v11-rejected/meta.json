@@ -18,7 +18,7 @@
   {
    "target": "lib",
    "features": "coverage",
-   "name": "coverage::profraw::tests::a_version_11_profile_from_rustc_1_100_is_read"
+   "name": "coverage::profraw::tests::a_version_11_profile_is_read"
   }
  ]
 }

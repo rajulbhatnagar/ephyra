@@ -29,9 +29,10 @@ const VARIANTS: [(u64, &str); 5] = [
     (1 << 63, "temporal profiling"),
 ];
 
-/// The most functions and counters a profile may claim.
-const MAX_RECORDS: u64 = 1 << 24;
-const MAX_COUNTERS: u64 = 1 << 28;
+/// The most functions and counters a profile may claim: 4 Mi functions
+/// (288 MiB of records) and 64 Mi counters (512 MiB).
+const MAX_RECORDS: u64 = 1 << 22;
+const MAX_COUNTERS: u64 = 1 << 26;
 /// The most bytes of binary ids, and of padding before the counters.
 const MAX_PREFIX: u64 = 1 << 20;
 
@@ -393,14 +394,18 @@ mod tests {
                         assert!(r.counters.end as u64 <= h.counters, "{r:?} in {h:?}");
                     }
                 },
-                Err(Unread::Refused(why)) if !known && case.bytes.len() >= 16 => {
+                // Only a file too short to say its version may be incomplete
+                // without one the table knows.
+                Err(Unread::Incomplete(why)) => {
+                    assert!(known || case.bytes.len() < 16, "version {actual:?}: {why}");
+                },
+                Err(Unread::Refused(why)) => {
                     let magic = u64::from_le_bytes(case.bytes[..8].try_into().unwrap());
-                    if magic == MAGIC {
+                    if magic == MAGIC && !known {
                         let v = actual.unwrap();
                         assert!(why.contains(&format!("version {v} ")), "{why}");
                     }
                 },
-                Err(_) => {},
             }
             if let Some(made) = &case.intact
                 && VERSIONS.iter().any(|l| l.version == case.version)
@@ -419,12 +424,12 @@ mod tests {
         report.assert_passed();
     }
 
-    /// The profile rustc 1.100 (LLVM 23) writes in continuous mode, as its
-    /// child in the RFC's spike wrote it: version 11, 32 bytes of binary ids,
-    /// three functions over 11 counters, the counter section 88 bytes before
-    /// the data section. A reader of version 10 only refuses it.
+    /// A version 11 profile, LLVM 23's layout, made here (the live test child
+    /// built by rustc 1.100 writes one too): 32 bytes of binary ids, three
+    /// functions over 11 counters, the counter section 88 bytes before the data
+    /// section. A reader of version 10 only refuses it.
     #[test]
-    fn a_version_11_profile_from_rustc_1_100_is_read() {
+    fn a_version_11_profile_is_read() {
         let layout = VERSIONS[1];
         let bytes = profile(&layout, 32, &[(1, 2, 0, 3), (3, 4, 3, 6), (5, 6, 9, 2)], 0, 11, -88);
         let h = header(&bytes, bytes.len() as u64).expect("version 11 is read");
