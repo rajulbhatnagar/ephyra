@@ -23,25 +23,32 @@ public class EphyraWorker {
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         dump.invoke(agent, true); // what ran before the first request is no request's
         Throwable broken = null; // the handler's failed initialization
+        boolean initialized = false;
         for (String line; (line = in.readLine()) != null; ) {
             // ephyra writes {"id":N,"seed":S,"deadline_ms":D,"input":...}, in that order.
             String id = line.substring(6, line.indexOf(',')), output, trace = "";
             String input = line.substring(line.indexOf(",\"input\":") + 9, line.length() - 1);
-            Throwable t = broken;
-            output = null;
-            if (t == null) {
+            if (!initialized) { // in the first request, the class invoke would initialize
+                initialized = true;
+                Class<?> c = handle.getDeclaringClass();
                 try {
-                    output = String.valueOf(handle.invoke(null, input)).replace('\n', ' ').replace('\r', ' ');
-                } catch (InvocationTargetException e) {
-                    t = e.getCause();
-                } catch (Error e) {
-                    // Thrown by invoke itself, not by handle: the handler's static initializer
-                    // failed (an Error as it is, anything else in ExceptionInInitializerError),
-                    // and the class stays unusable, so this is every later request's exception.
-                    // A class handle uses that fails comes through InvocationTargetException.
-                    t = broken = e; // its root cause is answered, as below
+                    Class.forName(c.getName(), true, c.getClassLoader());
+                } catch (Throwable e) { // the class stays unusable: every request's exception
+                    broken = e;
                 }
             }
+            // Only handle's own throwables are a request's; anything else ends the worker. A
+            // class handle uses that fails is per request (InvocationTargetException).
+            Throwable t = broken;
+            Object result = null;
+            if (t == null) {
+                try {
+                    result = handle.invoke(null, input);
+                } catch (InvocationTargetException e) {
+                    t = e.getCause();
+                }
+            }
+            output = t == null ? String.valueOf(result).replace('\n', ' ').replace('\r', ' ') : null;
             if (t != null) {
                 for (int i = 0; i < 16 && t.getCause() != null; i++) t = t.getCause(); // the root cause
                 String m = String.valueOf(t.getMessage());

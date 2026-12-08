@@ -74,7 +74,8 @@ pub(super) fn jvm_env(
 ///     -d glue glue/MapGen.java
 /// ```
 ///
-/// The handler is a class with `public static String handle(String input)`: the input
+/// The handler is a public class (in the default package too) with
+/// `public static String handle(String input)`: the input
 /// is the request's JSON text, and it returns the output's. What it throws becomes the
 /// output `{"exception": "<class>", "message": "<text>"}`, and the innermost frame of
 /// its root cause in a covered class is where the request failed, for fault
@@ -276,7 +277,8 @@ impl WorkerSpec {
 }
 
 /// Build the probe table of a Java spec before its worker starts: run `MapGen` once,
-/// with the worker's working directory and environment, within `table_timeout`. Adds the source
+/// with the worker's working directory and environment, within `table_timeout` (and
+/// the spec's `grace`). Adds the source
 /// directories to the spec's source roots. `cwd` is the worker's (absolute).
 pub(super) fn prepare(
     spec: &mut WorkerSpec,

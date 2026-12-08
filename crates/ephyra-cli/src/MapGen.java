@@ -34,14 +34,24 @@ public class MapGen {
             Path root = Paths.get(args[i]);
             TreeMap<String, Object> found = new TreeMap<>(); // name -> its path or zip entry
             ZipFile zip = null;
-            try { // a root that cannot be listed is skipped, as the JVM skips it
+            try { // a jar that cannot be opened is skipped, as the JVM skips it
                 if (Files.isDirectory(root)) {
-                    try (var walk = Files.walk(root, FileVisitOption.FOLLOW_LINKS)) { // as the JVM follows them
-                        for (Path p : (Iterable<Path>) walk::iterator) {
+                    // Links are followed, as the JVM follows them; a subtree that cannot be
+                    // listed (or a link cycle) is noted, and the rest is read.
+                    Files.walkFileTree(root, EnumSet.of(FileVisitOption.FOLLOW_LINKS), Integer.MAX_VALUE, new SimpleFileVisitor<Path>() {
+                        @Override
+                        public FileVisitResult visitFile(Path p, java.nio.file.attribute.BasicFileAttributes a) {
                             String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
                             if (covered(rel, includes, excludes)) found.put(rel, p);
+                            return FileVisitResult.CONTINUE;
                         }
-                    }
+
+                        @Override
+                        public FileVisitResult visitFileFailed(Path p, IOException e) {
+                            skipped.append(skipped.length() > 0 ? "," : "").append('[').append(q(p.toString())).append(',').append(q(String.valueOf(e))).append(']');
+                            return FileVisitResult.CONTINUE;
+                        }
+                    });
                 } else {
                     zip = new ZipFile(root.toFile());
                     for (var e : Collections.list(zip.entries()))

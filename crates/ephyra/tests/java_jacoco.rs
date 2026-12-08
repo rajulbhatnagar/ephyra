@@ -426,8 +426,9 @@ fn a_failing_static_initializer_is_every_request_s_exception() {
     assert_eq!(worker.call::<_, Value>(&7).unwrap_or_else(|f| f.fail()), 7);
 }
 
-/// A classpath directory reached through a symlink is read, as the JVM reads it, and an
-/// entry that is no jar is skipped with a note, as the JVM skips it.
+/// A classpath directory reached through a symlink is read, as the JVM reads it, a link
+/// cycle inside it is noted and the rest read, and an entry that is no jar is skipped
+/// with a note, as the JVM skips it.
 #[test]
 fn a_linked_directory_is_read_and_a_file_that_is_no_jar_skipped() {
     let Some(jars) = ready() else {
@@ -437,6 +438,7 @@ fn a_linked_directory_is_read_and_a_file_that_is_no_jar_skipped() {
     let dir = dir.path();
     setup(dir, &jars);
     std::os::unix::fs::symlink(dir.join("classes"), dir.join("linked")).unwrap();
+    std::os::unix::fs::symlink(".", dir.join("classes/demo/self")).unwrap();
     std::fs::write(dir.join("junk.jar"), "not a zip").unwrap();
     let java = Java::new("demo.Harness", &jars.agent, "demo.*")
         .classpath(["linked", "junk.jar", "glue"])
@@ -470,5 +472,7 @@ fn a_linked_directory_is_read_and_a_file_that_is_no_jar_skipped() {
         .filter(|w| w.kind == "coverage_source")
         .map(|w| w.message.as_str())
         .collect();
-    assert!(notes.len() == 1 && notes[0].contains("(the first: junk.jar)"), "{notes:?}");
+    assert!(notes.len() == 1, "{notes:?}");
+    assert!(notes[0].starts_with("2 class files or classpath entries"), "{notes:?}");
+    assert!(notes[0].contains("(the first: linked/demo/self)"), "{notes:?}");
 }
