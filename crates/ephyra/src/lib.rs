@@ -34,9 +34,10 @@
 //!   failure comes with the functions ranked by how much their coverage
 //!   separates failing runs from passing ones (the `coverage` module,
 //!   behind the feature of the same name).
-//! - With the `worker` feature (Linux), [`worker`] drives a program in another
-//!   language as a long-lived worker process spoken to in JSON lines: crashes,
-//!   timeouts and protocol errors become failures with distinct signatures.
+//! - With the `worker` feature (Linux), the `worker` module drives a program
+//!   in another language as a long-lived worker process spoken to in JSON
+//!   lines: crashes, timeouts and protocol errors become failures with
+//!   distinct signatures.
 //!
 //! The API is not yet frozen.
 //!

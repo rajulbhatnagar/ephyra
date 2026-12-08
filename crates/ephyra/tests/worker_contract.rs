@@ -722,8 +722,11 @@ mod contract {
                         out.write_all(reply(request["deadline_ms"].clone()).as_bytes()).unwrap();
                     },
                     Action::Env => {
+                        // An instrumented build's profile runtime sets this one in its
+                        // own process before `main`: it did not come from the driver.
                         let mut keys: Vec<String> = std::env::vars_os()
                             .map(|(k, _)| k.to_string_lossy().into_owned())
+                            .filter(|k| k != "__LLVM_PROFILE_RT_INIT_ONCE")
                             .collect();
                         keys.sort();
                         out.write_all(reply(json!(keys)).as_bytes()).unwrap();
