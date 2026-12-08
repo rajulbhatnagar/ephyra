@@ -13,11 +13,12 @@ public class EphyraWorker {
     public static void main(String[] args) throws Throwable {
         PrintStream out = new PrintStream(new FileOutputStream(FileDescriptor.out), false, "UTF-8");
         System.setOut(System.err); // the protocol keeps fd 1
-        Method handle = Class.forName(args[0]).getMethod("handle", String.class);
         Class<?> api = Class.forName("org.jacoco.agent.rt.IAgent");
         Object agent = Class.forName("org.jacoco.agent.rt.RT").getMethod("getAgent").invoke(null);
         Method dump = api.getMethod("getExecutionData", boolean.class);
         String version = q((String) api.getMethod("getVersion").invoke(agent));
+        // Loaded, not initialized: its static initializer runs in the first request (MapGen checked it).
+        Method handle = Class.forName(args[0], false, EphyraWorker.class.getClassLoader()).getMethod("handle", String.class);
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         dump.invoke(agent, true); // what ran before the first request is no request's
         for (String line; (line = in.readLine()) != null; ) {
@@ -26,8 +27,8 @@ public class EphyraWorker {
             String input = line.substring(line.indexOf(",\"input\":") + 9, line.length() - 1);
             try {
                 output = String.valueOf(handle.invoke(null, input)).replace('\n', ' ').replace('\r', ' ');
-            } catch (InvocationTargetException e) {
-                Throwable t = e.getCause();
+            } catch (InvocationTargetException | ExceptionInInitializerError e) {
+                Throwable t = e.getCause() == null ? e : e.getCause();
                 for (int i = 0; i < 16 && t.getCause() != null; i++) t = t.getCause(); // the root cause
                 String m = String.valueOf(t.getMessage());
                 output = "{\"exception\":" + q(t.getClass().getName()) + ",\"message\":" + q(m.substring(0, Math.min(m.length(), 4096))) + "}";

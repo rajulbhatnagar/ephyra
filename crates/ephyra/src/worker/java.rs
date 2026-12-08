@@ -11,6 +11,7 @@ use std::{
         PathBuf,
     },
     sync::Arc,
+    time::Duration,
 };
 
 use serde_json::Value;
@@ -32,10 +33,20 @@ const GLUE: &str = "EphyraWorker:EphyraWorker$*:MapGen:MapGen$*";
 /// The longest table `MapGen` may answer with, in bytes.
 const MAX_TABLE: usize = 64 << 20;
 
-/// The environment variables a JVM reads options from, which never reach a Java worker
-/// unless [`Env::set`](super::Env::set) sets them: they could load another agent (a
+/// How long `MapGen` may take by default.
+const TABLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The environment variables a JVM reads options from (HotSpot's, the `java` launcher's,
+/// OpenJ9's and IBM's), which never reach a Java worker unless
+/// [`Env::set`](super::Env::set) sets them: they could load another agent (a
 /// debugger's, which listens on a port) or change the coverage agent's options.
-const JVM_OPTION_VARIABLES: [&str; 3] = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"];
+const JVM_OPTION_VARIABLES: [&str; 5] = [
+    "JAVA_TOOL_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "_JAVA_OPTIONS",
+    "OPENJ9_JAVA_OPTIONS",
+    "IBM_JAVA_OPTIONS",
+];
 
 /// A JVM's environment: `env` without the JVM option variables, except those `spec`
 /// sets explicitly.
@@ -82,17 +93,27 @@ pub(super) fn jvm_env(
 /// - **Coverage** is per request and by line, without counts (`coverage source: jacoco
 ///   (probes), no counts`): the lines of a request are the union of the lines of the
 ///   probes it set, as JaCoCo's Analyzer reports them.
-/// - **No port is opened:** the agent runs with `output=none`. The JVM option
-///   variables (`JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`) do not reach
-///   the JVM, even with [`Env::inherit`](super::Env::inherit), unless set with
-///   [`Env::set`](super::Env::set); give JVM options with [`jvm_args`](Self::jvm_args).
+/// - **No port is opened** by what ephyra starts: the agent runs with `output=none`, and
+///   the JVM option variables (`JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`,
+///   `OPENJ9_JAVA_OPTIONS`, `IBM_JAVA_OPTIONS`) do not reach the JVM, even with
+///   [`Env::inherit`](super::Env::inherit), unless set with
+///   [`Env::set`](super::Env::set). Options given with [`jvm_args`](Self::jvm_args)
+///   (a debugger's `-agentlib:jdwp`, say) are the caller's, and not checked.
+/// - **The table** is built by `MapGen` at each [`Worker::spawn`], with one Analyzer
+///   pass per probe: seconds for a few hundred classes, more for large ones; narrow the
+///   includes, or raise [`table_timeout`](Self::table_timeout). `MapGen` also checks the
+///   handler, so a missing or wrong one fails the spawn, not the first input.
 /// - **The class files** `MapGen` reads (the classpath's, matching the includes) must
 ///   be the ones the agent instruments, since a class is known by the CRC64 of its class
 ///   file, and `MapGen` must run with the agent's JaCoCo version. A class that ran but
 ///   is not in the table is noted in the report's health, and a request under another
 ///   JaCoCo is missing.
-/// - **Static initializers** run when a class is first used, so their lines are the
-///   coverage of the request that first used it.
+/// - **Static initializers** run when a class is first used, the handler's included, so
+///   their lines are the coverage of the request that first used it. A class the agent
+///   instruments that the table cannot hold (a class file JaCoCo cannot read) is noted in
+///   the report's health. Stack traces are kept for every throw
+///   (`-XX:-OmitStackTraceInFastThrow`), so a failure keeps its location however often
+///   it happens.
 /// - A crash (`Runtime.halt`, a JVM abort) loses that request's coverage: it is
 ///   missing. Coverage from threads the request did not start, but that run covered
 ///   code during it, is the request's.
@@ -108,6 +129,7 @@ pub struct Java {
     tools: Vec<PathBuf>,
     sources: Vec<PathBuf>,
     jvm_args: Vec<OsString>,
+    table_timeout: Duration,
 }
 
 impl Java {
@@ -129,7 +151,14 @@ impl Java {
             tools: Vec::new(),
             sources: Vec::new(),
             jvm_args: Vec::new(),
+            table_timeout: TABLE_TIMEOUT,
         }
+    }
+
+    /// How long `MapGen` may take to build the table, at each spawn. Default 5 minutes.
+    pub fn table_timeout(mut self, timeout: Duration) -> Self {
+        self.table_timeout = timeout;
+        self
     }
 
     /// The `java` to run. Default `java`, looked up in `PATH`.
@@ -189,15 +218,14 @@ impl Java {
                 self.agent.display()
             ));
         }
-        if let Some(entry) = self
-            .classpath
-            .iter()
-            .chain(&self.tools)
-            .find(|e| e.as_os_str().as_encoded_bytes().contains(&b':'))
-        {
+        if let Some(entry) = self.classpath.iter().chain(&self.tools).find(|e| {
+            let bytes = e.as_os_str().as_encoded_bytes();
+            bytes.is_empty() || bytes.contains(&b':') || bytes.contains(&b'*')
+        }) {
             return Err(format!(
-                "the classpath entry {} has a `:`, the classpath separator",
-                entry.display()
+                "the classpath entry {entry:?} is empty, or has a `:` (the classpath \
+                 separator) or a `*` (a wildcard MapGen does not read): name each directory \
+                 and jar"
             ));
         }
         if self.classpath.is_empty() {
@@ -234,6 +262,7 @@ impl WorkerSpec {
         let classpath = Java::joined(&java.classpath.iter().collect::<Vec<_>>());
         let mut spec = WorkerSpec::new(&java.program)
             .args(java.jvm_args.iter().cloned())
+            .args(["-XX:-OmitStackTraceInFastThrow"])
             .args([agent, "-cp".into(), classpath, "EphyraWorker".into(), (&java.handler).into()])
             .max_message(16 << 20);
         spec.java = Some(Arc::new(java));
@@ -259,16 +288,22 @@ pub(super) fn prepare(
         }
     };
     java.check().map_err(|why| fail(format!("the Java worker: {why}"), Tail::default()))?;
+    if !cwd.join(&java.agent).is_file() {
+        return Err(fail(
+            format!("the Java worker: the JaCoCo agent {} is not a file", java.agent.display()),
+            Tail::default(),
+        ));
+    }
     let classpath: Vec<&PathBuf> = java.classpath.iter().chain(&java.tools).collect();
     let mut mapgen = WorkerSpec::new(&java.program)
         .args(java.jvm_args.iter().cloned())
         .args(["-cp".into(), Java::joined(&classpath), OsString::from("MapGen")])
-        .args([java.includes.as_str(), GLUE])
+        .args([java.handler.as_str(), java.includes.as_str(), GLUE])
         .args(java.classpath.iter().map(|e| e.as_os_str().to_owned()))
         .cwd(cwd)
         .env(spec.env.clone())
-        .timeout(spec.timeout)
-        .startup_timeout(spec.startup_timeout)
+        .timeout(java.table_timeout)
+        .startup_timeout(Duration::ZERO)
         .grace(spec.grace)
         .stderr_tail(spec.stderr_tail)
         .max_message(MAX_TABLE)
@@ -314,6 +349,8 @@ mod tests {
             ("JAVA_TOOL_OPTIONS", "-agentlib:jdwp=transport=dt_socket,server=y,address=5005"),
             ("JDK_JAVA_OPTIONS", "-Dx=1"),
             ("_JAVA_OPTIONS", "-Dy=1"),
+            ("OPENJ9_JAVA_OPTIONS", "-Xjit:count=0"),
+            ("IBM_JAVA_OPTIONS", "-Dz=1"),
             ("LANG", "C"),
         ]
         .into_iter()
@@ -344,10 +381,13 @@ mod tests {
             Java::new("demo.Harness", "agent.jar", "").classpath(["c"]),
             Java::new("", "agent.jar", "demo.*").classpath(["c"]),
             Java::new("demo.Harness", "agent.jar", "demo.*"),
+            ok.clone().classpath(["lib/*"]),
+            ok.clone().tools([""]),
         ] {
             assert!(bad.check().is_err(), "{bad:?}");
         }
         let spec = WorkerSpec::java(ok);
+        assert!(spec.args.iter().any(|a| a == "-XX:-OmitStackTraceInFastThrow"));
         let agent =
             spec.args.iter().find(|a| a.to_string_lossy().starts_with("-javaagent:")).unwrap();
         assert_eq!(

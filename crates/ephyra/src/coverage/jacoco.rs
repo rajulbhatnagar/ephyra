@@ -59,6 +59,8 @@ const MAX_PATH: usize = 4096;
 const MAX_SPAN: u32 = 1 << 16;
 /// The most stack frames of a failure looked at for its location.
 const MAX_FRAMES: usize = 256;
+/// The most classes outside the table one reply notes.
+const MAX_UNKNOWN: usize = 8;
 
 /// One class's probes in an execution data stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +164,7 @@ fn mutf8(bytes: &[u8]) -> Option<String> {
         let b = bytes[i];
         let cont = |k: usize| bytes.get(i + k).copied().filter(|c| c & 0xc0 == 0x80);
         let (unit, n) = match b {
-            0x01..=0x7f => (u16::from(b), 1),
+            0x00..=0x7f => (u16::from(b), 1),
             0xc0..=0xdf => (u16::from(b & 0x1f) << 6 | u16::from(cont(1)? & 0x3f), 2),
             0xe0..=0xef => {
                 let (c1, c2) = (cont(1)?, cont(2)?);
@@ -383,16 +385,21 @@ impl ProbeTable {
                 .and_then(|s| u64::from_str_radix(s, 16).ok())
                 .ok_or("a class id that is not 1 to 16 hex digits")?;
             let name = field(class, "name")?.as_str().ok_or("a class name that is not a string")?;
+            // As messages show it: MapGen's names are not trusted either.
+            let shown = super::wire::clean(name, 256);
             let probes = field(class, "probes")?
                 .as_u64()
                 .and_then(|p| usize::try_from(p).ok())
                 .filter(|&p| p <= MAX_PROBES)
-                .ok_or_else(|| format!("class {name}: a probe count past {MAX_PROBES}"))?;
+                .ok_or_else(|| format!("class {shown}: a probe count past {MAX_PROBES}"))?;
             let methods =
                 field(class, "methods")?.as_array().ok_or("a class's methods are not an array")?;
             let map = field(class, "map")?.as_array().ok_or("a class's map is not an array")?;
             if map.len() != probes {
-                return Err(format!("class {name}: {} probes mapped, {probes} counted", map.len()));
+                return Err(format!(
+                    "class {shown}: {} probes mapped, {probes} counted",
+                    map.len()
+                ));
             }
             if let Some(known) = table.classes.get(&id) {
                 // The same class file twice on the classpath: the same table.
@@ -400,42 +407,43 @@ impl ProbeTable {
                     continue;
                 }
                 return Err(format!(
-                    "classes {} and {name} have the same class id {id:016x}",
-                    known.name
+                    "classes {} and {shown} have the same class id {id:016x}",
+                    super::wire::clean(&known.name, 256)
                 ));
             }
             let source = match field(class, "file")? {
                 Value::Null => None,
                 Value::String(rel) => Some(file(rel)),
-                _ => return Err(format!("class {name}: a file that is not a string")),
+                _ => return Err(format!("class {shown}: a file that is not a string")),
             };
-            let source = source.filter(|f| {
-                let fits = f.len() <= MAX_PATH;
-                if !fits {
-                    too_long.push(name.to_string());
-                }
-                fits
-            });
+            let long_path = source.as_ref().is_some_and(|f| f.len() > MAX_PATH);
+            if long_path {
+                // Its methods are left out with it, as one entry.
+                too_long.push(name.to_string());
+            }
+            let source = source.filter(|f| f.len() <= MAX_PATH);
             // Each method's lines, with the worker's counter of each, when it is in the
             // table.
             let mut method_lines: Vec<Option<HashMap<u32, u32>>> =
                 Vec::with_capacity(methods.len());
-            let overloaded = |m: &str| {
-                methods.iter().filter(|o| o.get(0).and_then(Value::as_str) == Some(m)).count() > 1
-            };
+            let mut uses = HashMap::<&str, usize>::new();
+            for m in methods.iter().filter_map(|m| m.get(0).and_then(Value::as_str)) {
+                *uses.entry(m).or_default() += 1;
+            }
+            let overloaded = |m: &str| uses.get(m).copied().unwrap_or(0) > 1;
             for method in methods {
                 let (m_name, desc, lines) = method
                     .as_array()
                     .filter(|m| m.len() == 3)
                     .and_then(|m| Some((m[0].as_str()?, m[1].as_str()?, m[2].as_array()?)))
                     .ok_or_else(|| {
-                        format!("class {name}: a method that is not [name, desc, lines]")
+                        format!("class {shown}: a method that is not [name, desc, lines]")
                     })?;
                 let lines: Vec<u32> = lines
                     .iter()
                     .map(|l| l.as_u64().and_then(|l| u32::try_from(l).ok()).filter(|&l| l > 0))
                     .collect::<Option<_>>()
-                    .ok_or_else(|| format!("class {name}: a line that is not 1 to 2^32 - 1"))?;
+                    .ok_or_else(|| format!("class {shown}: a line that is not 1 to 2^32 - 1"))?;
                 let mut distinct = lines.clone();
                 distinct.sort_unstable();
                 distinct.dedup();
@@ -451,7 +459,7 @@ impl ProbeTable {
                 let (Some(source), Some(&first), Some(&last)) =
                     (&source, distinct.first(), distinct.last())
                 else {
-                    no_lines += 1;
+                    no_lines += usize::from(!long_path);
                     method_lines.push(None);
                     continue;
                 };
@@ -467,6 +475,12 @@ impl ProbeTable {
                     return Err(format!(
                         "more than {} lines in the classes covered; narrow the includes",
                         limits.counters
+                    ));
+                }
+                if !file_ids.contains_key(source) && files.len() >= limits.files {
+                    return Err(format!(
+                        "more than {} source files in the classes covered; narrow the includes",
+                        limits.files
                     ));
                 }
                 let next_file = files.len();
@@ -487,31 +501,32 @@ impl ProbeTable {
             offsets.push(0u32);
             for (p, pairs) in map.iter().enumerate() {
                 let pairs = pairs.as_array().filter(|a| a.len() % 2 == 0).ok_or_else(|| {
-                    format!("class {name}: probe {p}'s map is not [method, line, ...]")
+                    format!("class {shown}: probe {p}'s map is not [method, line, ...]")
                 })?;
                 let mut set = BTreeSet::new();
                 for pair in pairs.as_chunks::<2>().0 {
                     let (m, line) = (pair[0].as_u64(), pair[1].as_u64());
                     let method =
                         m.and_then(|m| method_lines.get(usize::try_from(m).ok()?)).ok_or_else(
-                            || format!("class {name}: probe {p} names a method it lacks"),
+                            || format!("class {shown}: probe {p} names a method it lacks"),
                         )?;
                     let Some(method) = method else {
                         continue;
                     };
                     let counter =
                         line.and_then(|l| method.get(&u32::try_from(l).ok()?)).ok_or_else(
-                            || format!("class {name}: probe {p} names a line its method lacks"),
+                            || format!("class {shown}: probe {p} names a line its method lacks"),
                         )?;
                     set.insert(*counter);
                 }
                 counters.extend(set);
                 offsets.push(
                     u32::try_from(counters.len())
-                        .map_err(|_| format!("class {name}: too large"))?,
+                        .map_err(|_| format!("class {shown}: too large"))?,
                 );
             }
-            table.by_name.insert(name.to_string(), id);
+            // The JVM loads the first of two classes of one name on the classpath.
+            table.by_name.entry(name.to_string()).or_insert(id);
             table.classes.insert(
                 id,
                 Class {
@@ -522,6 +537,19 @@ impl ProbeTable {
                     file: source,
                 },
             );
+        }
+        if let Some(skipped) = output.get("skipped").and_then(Value::as_array)
+            && let Some(first) = skipped.first()
+        {
+            let first = first.get(0).and_then(Value::as_str).unwrap_or("?");
+            table.notes.push(format!(
+                "{} class file{} matching the includes could not be read by MapGen (the first: \
+                 {}), and {} not tracked",
+                skipped.len(),
+                if skipped.len() == 1 { "" } else { "s" },
+                super::wire::clean(first, 256),
+                if skipped.len() == 1 { "is" } else { "are" }
+            ));
         }
         if no_lines > 0 {
             table.notes.push(format!(
@@ -599,9 +627,38 @@ impl ProbeTable {
             .ok_or("the reply has no `ephyra.jacoco` execution data")?;
         let exec = base64(exec).map_err(|e| format!("its execution data: {e}"))?;
         let classes = parse_exec(&exec).map_err(|e| format!("its execution data: {}", e.0))?;
-        let mut hits = BTreeSet::new();
+        // Appended dumps may name a class more than once: its probes are OR-ed first, so
+        // the work is the stream's size, not its size times the lines of a probe.
+        let mut merged: HashMap<u64, ExecClass> = HashMap::new();
+        let mut order = Vec::new();
         for class in classes {
+            match merged.get_mut(&class.id) {
+                Some(seen) if seen.name == class.name && seen.probes == class.probes => {
+                    for (a, b) in seen.bits.iter_mut().zip(&class.bits) {
+                        *a |= b;
+                    }
+                },
+                Some(seen) => {
+                    return Err(format!(
+                        "class id {:016x} is both {} and {} in the run",
+                        class.id,
+                        super::wire::clean(&seen.name, 256),
+                        super::wire::clean(&class.name, 256)
+                    ));
+                },
+                None => {
+                    order.push(class.id);
+                    merged.insert(class.id, class);
+                },
+            }
+        }
+        let mut hits = BTreeSet::new();
+        for id in order {
+            let class = &merged[&id];
             let Some(known) = self.classes.get(&class.id) else {
+                if unknown.len() >= MAX_UNKNOWN {
+                    continue;
+                }
                 unknown.push(format!(
                     "class {} (id {:016x}) ran under the agent, but the probe table does not \
                      have it: its class file is not on the classpath MapGen read, or differs \
@@ -615,14 +672,16 @@ impl ProbeTable {
                 return Err(format!(
                     "class id {:016x} is {} in the probe table but {} in the run",
                     class.id,
-                    known.name,
+                    super::wire::clean(&known.name, 256),
                     super::wire::clean(&class.name, 256)
                 ));
             }
             if known.probes != class.probes {
                 return Err(format!(
                     "class {} has {} probes in the run but {} in the probe table",
-                    known.name, class.probes, known.probes
+                    super::wire::clean(&known.name, 256),
+                    class.probes,
+                    known.probes
                 ));
             }
             for probe in class.hit() {
@@ -887,6 +946,65 @@ mod tests {
         assert_eq!(out.ephyra["at"], json!({"file": "src/Target.java", "line": 12}));
     }
 
+    /// A fresh worker process is announced the table again, and its numbering is the
+    /// same: what a request hits after a restart is the same counters of the model.
+    #[test]
+    fn a_restarted_worker_keeps_its_counters() {
+        use crate::coverage::{
+            source::{
+                CaseCoverage,
+                CoverageSource,
+            },
+            wire::WireCoverage,
+        };
+        let mut skipped = spike_table();
+        skipped["skipped"] = json!([["demo/Bad.class", "java.lang.IllegalArgumentException"]]);
+        let table = ProbeTable::from_mapgen(&skipped, str::to_string).unwrap();
+        let wire = WireCoverage::new();
+        wire.set_standing_notes(table.notes().to_vec());
+        let mut probes = vec![false; 21];
+        probes[3] = true;
+        let target = ExecClass::new(0x3c3d_764b_1423_56bc, "Target", &probes);
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            wire.process_started();
+            wire.announce(table.announce());
+            wire.start_run();
+            wire.begin_case();
+            wire.reply(Some(&reply(&table, std::slice::from_ref(&target)).ephyra));
+            match wire.end_case() {
+                CaseCoverage::Hits(delta) => seen.push(delta.hits().to_vec()),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(seen[0], [(3, 1), (4, 1)]);
+        assert_eq!(seen[0], seen[1]);
+        assert_eq!(wire.model().functions().len(), 4, "announced twice, interned once");
+        assert_eq!(wire.info().name, "jacoco (probes)");
+        let health = wire.health();
+        assert!(health.iter().any(|h| h.contains("demo/Bad.class")), "{health:?}");
+    }
+
+    /// A class named twice in one dump is OR-ed; named twice differently, the request's
+    /// coverage is missing; many classes outside the table make a few notes.
+    #[test]
+    fn repeated_and_unknown_classes() {
+        let table = ProbeTable::from_mapgen(&spike_table(), str::to_string).unwrap();
+        let id = 0x3c3d_764b_1423_56bc;
+        let (mut a, mut b) = (vec![false; 21], vec![false; 21]);
+        a[1] = true;
+        b[20] = true;
+        let out =
+            reply(&table, &[ExecClass::new(id, "Target", &a), ExecClass::new(id, "Target", &b)]);
+        assert_eq!(out.ephyra, json!({"cov": {"h": [[3, 1], [12, 1]]}}));
+        let out =
+            reply(&table, &[ExecClass::new(id, "Target", &a), ExecClass::new(id, "Other", &b)]);
+        assert!(out.missing.unwrap().contains("both Target and Other"));
+        let many: Vec<ExecClass> = (0..100).map(|i| ExecClass::new(i, "X", &[true])).collect();
+        let out = reply(&table, &many);
+        assert_eq!((out.missing, out.unknown.len()), (None, MAX_UNKNOWN));
+    }
+
     #[test]
     fn a_table_that_is_not_mapgen_s_is_refused() {
         let base = spike_table();
@@ -916,6 +1034,15 @@ mod tests {
             let err = ProbeTable::from_mapgen(&v, str::to_string).unwrap_err();
             assert!(err.contains(why), "{why}: {err}");
         }
+        let mut bidi = base.clone();
+        bidi["classes"][1]["name"] = json!("T\u{202e}x");
+        bidi["classes"][1]["probes"] = json!(20);
+        let err = ProbeTable::from_mapgen(&bidi, str::to_string).unwrap_err();
+        assert!(err.contains("T\\u{202e}x"), "{err}");
+        let long = ProbeTable::from_mapgen(&base, |rel| format!("{}/{rel}", "d".repeat(MAX_PATH)))
+            .unwrap();
+        assert_eq!(long.notes().len(), 1, "{:?}", long.notes());
+        assert!(long.notes()[0].contains("2 methods or source files"), "{:?}", long.notes());
         // The same class file twice is one class; a method without lines is noted.
         let mut twice = base.clone();
         let dup = twice["classes"][1].clone();

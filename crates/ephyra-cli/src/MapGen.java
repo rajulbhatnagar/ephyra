@@ -1,10 +1,11 @@
 // MapGen: the probe -> line table of the classes ephyra's JaCoCo coverage covers, built once
 // when the worker starts, with JaCoCo's own Analyzer, one probe at a time. Written out by
 // `ephyra worker-shim java`; run by `WorkerSpec::java` as
-// `java MapGen <includes> <excludes> <class directory or jar>...`, which answers one
-// ephyra::worker request with the table. Compile with JaCoCo core and ASM on the classpath,
-// the same JaCoCo version as the agent.
+// `java MapGen <handler> <includes> <excludes> <class directory or jar>...`, which checks
+// the handler and answers one ephyra::worker request with the table. Compile with JaCoCo
+// core and ASM on the classpath, the same JaCoCo version as the agent.
 import java.io.*;
+import java.lang.reflect.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -21,52 +22,89 @@ public class MapGen {
         PrintStream out = new PrintStream(new FileOutputStream(FileDescriptor.out), false, "UTF-8");
         System.setOut(System.err);
         String line = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)).readLine();
-        WildcardMatcher includes = new WildcardMatcher(args[0]), excludes = new WildcardMatcher(args[1]);
-        StringBuilder classes = new StringBuilder();
-        for (int i = 2; i < args.length; i++) {
+        for (int i = 3; i < args.length; i++)
+            if (!Files.isDirectory(Paths.get(args[i])) && !Files.isRegularFile(Paths.get(args[i])))
+                fail("the classpath entry " + args[i] + " is not a directory or a file");
+        handler(args[0]);
+        WildcardMatcher includes = new WildcardMatcher(args[1]), excludes = new WildcardMatcher(args[2]);
+        StringBuilder classes = new StringBuilder(), skipped = new StringBuilder();
+        for (int i = 3; i < args.length; i++) {
             Path root = Paths.get(args[i]);
             Map<String, byte[]> found = new TreeMap<>();
             if (Files.isDirectory(root)) {
                 try (var walk = Files.walk(root)) {
-                    for (Path p : (Iterable<Path>) walk::iterator)
-                        if (p.toString().endsWith(".class")) found.put(root.relativize(p).toString().replace(File.separatorChar, '/'), Files.readAllBytes(p));
+                    for (Path p : (Iterable<Path>) walk::iterator) {
+                        String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
+                        if (covered(rel, includes, excludes)) found.put(rel, Files.readAllBytes(p));
+                    }
                 }
             } else if (Files.isRegularFile(root)) {
                 try (ZipFile zip = new ZipFile(root.toFile())) {
                     for (var e : Collections.list(zip.entries()))
-                        if (e.getName().endsWith(".class") && !e.getName().startsWith("META-INF/")) found.put(e.getName(), zip.getInputStream(e).readAllBytes());
+                        if (!e.getName().startsWith("META-INF/") && covered(e.getName(), includes, excludes))
+                            found.put(e.getName(), zip.getInputStream(e).readAllBytes());
                 }
             }
             for (var c : found.entrySet()) {
-                String name = c.getKey().substring(0, c.getKey().length() - 6).replace('/', '.');
-                if (includes.matches(name) && !excludes.matches(name) && !name.endsWith("module-info") && !name.endsWith("package-info"))
+                try {
                     map(c.getValue(), c.getKey(), classes);
+                } catch (Exception e) { // what the agent cannot instrument either
+                    skipped.append(skipped.length() > 0 ? "," : "").append('[').append(q(c.getKey())).append(',').append(q(String.valueOf(e))).append(']');
+                }
             }
         }
         String id = line.substring(6, line.indexOf(','));
-        out.print("{\"id\":" + id + ",\"output\":{\"jacoco\":" + q(JaCoCo.VERSION) + ",\"classes\":[" + classes + "]}}\n");
+        out.print("{\"id\":" + id + ",\"output\":{\"jacoco\":" + q(JaCoCo.VERSION) + ",\"classes\":[" + classes + "],\"skipped\":[" + skipped + "]}}\n");
         out.flush();
     }
 
+    // The handler EphyraWorker calls must be there: a public class with a public static String handle(String).
+    static void handler(String name) {
+        try {
+            Class<?> c = Class.forName(name, false, MapGen.class.getClassLoader());
+            Method m = c.getMethod("handle", String.class);
+            if (Modifier.isPublic(c.getModifiers()) && Modifier.isStatic(m.getModifiers()) && m.getReturnType() == String.class) return;
+        } catch (ClassNotFoundException | NoSuchMethodException | LinkageError e) {
+            fail("the handler " + name + ": " + e);
+        }
+        fail("the handler " + name + " must be a public class with public static String handle(String)");
+    }
+
+    static void fail(String why) {
+        System.err.println("MapGen: " + why);
+        System.exit(2);
+    }
+
+    static boolean covered(String rel, WildcardMatcher includes, WildcardMatcher excludes) {
+        if (!rel.endsWith(".class") || rel.endsWith("module-info.class") || rel.endsWith("package-info.class")) return false;
+        String name = rel.substring(0, rel.length() - 6).replace('/', '.');
+        return includes.matches(name) && !excludes.matches(name);
+    }
+
     // One class: {"id", "name", "file", "probes", "methods": [[name, desc, [lines]]], "map": [[method, line, ...] per probe]}.
+    // A synthetic class (the agent instruments it, the Analyzer does not report it) has no methods.
     static void map(byte[] bytes, String where, StringBuilder out) throws Exception {
+        long[] id = {0};
         int[] probes = {0};
-        new Instrumenter((id, name, count, mv) -> { probes[0] = Math.max(probes[0], count); mv.visitInsn(Opcodes.ACONST_NULL); return 1; }).instrument(bytes, where);
+        String[] vmName = {null};
+        new Instrumenter((classid, name, count, mv) -> { id[0] = classid; vmName[0] = name; probes[0] = Math.max(probes[0], count); mv.visitInsn(Opcodes.ACONST_NULL); return 1; }).instrument(bytes, where);
+        if (probes[0] == 0) return; // no code: the agent records nothing for it
         IClassCoverage all = analyze(bytes, where, null);
-        if (all == null || probes[0] == 0) return; // synthetic, or no code
-        List<IMethodCoverage> methods = new ArrayList<>(all.getMethods());
+        List<IMethodCoverage> methods = all == null ? List.of() : new ArrayList<>(all.getMethods());
         StringBuilder m = new StringBuilder(), p = new StringBuilder();
         for (IMethodCoverage method : methods) m.append(m.length() > 0 ? "," : "").append('[').append(q(method.getName())).append(',').append(q(method.getDesc())).append(",[").append(lines(method, false)).append("]]");
         for (int probe = 0; probe < probes[0]; probe++) {
-            boolean[] set = new boolean[probes[0]];
-            set[probe] = true;
-            List<IMethodCoverage> hit = new ArrayList<>(analyze(bytes, where, new ExecutionData(all.getId(), all.getName(), set)).getMethods());
             StringBuilder pairs = new StringBuilder();
-            for (int k = 0; k < hit.size(); k++) for (String l : lines(hit.get(k), true).split(",")) if (!l.isEmpty()) pairs.append(pairs.length() > 0 ? "," : "").append(k).append(',').append(l);
+            if (all != null) {
+                boolean[] set = new boolean[probes[0]];
+                set[probe] = true;
+                List<IMethodCoverage> hit = new ArrayList<>(analyze(bytes, where, new ExecutionData(id[0], vmName[0], set)).getMethods());
+                for (int k = 0; k < hit.size(); k++) for (String l : lines(hit.get(k), true).split(",")) if (!l.isEmpty()) pairs.append(pairs.length() > 0 ? "," : "").append(k).append(',').append(l);
+            }
             p.append(probe > 0 ? "," : "").append('[').append(pairs).append(']');
         }
-        String file = all.getSourceFileName() == null ? "null" : q((all.getPackageName().isEmpty() ? "" : all.getPackageName() + "/") + all.getSourceFileName());
-        out.append(out.length() > 0 ? "," : "").append(String.format("{\"id\":\"%016x\",\"name\":%s,\"file\":%s,\"probes\":%d,\"methods\":[%s],\"map\":[%s]}", all.getId(), q(all.getName()), file, probes[0], m, p));
+        String file = all == null || all.getSourceFileName() == null ? "null" : q((all.getPackageName().isEmpty() ? "" : all.getPackageName() + "/") + all.getSourceFileName());
+        out.append(out.length() > 0 ? "," : "").append(String.format("{\"id\":\"%016x\",\"name\":%s,\"file\":%s,\"probes\":%d,\"methods\":[%s],\"map\":[%s]}", id[0], q(vmName[0]), file, probes[0], m, p));
     }
 
     static IClassCoverage analyze(byte[] bytes, String where, ExecutionData data) throws IOException {

@@ -81,6 +81,21 @@ public class Fragile {
 }
 ";
 
+/// An enum switch: javac adds a synthetic class (`Shade$1`, the switch map), which the
+/// agent instruments but JaCoCo's Analyzer does not report.
+const SHADE: &str = "\
+package demo;
+public class Shade {
+    enum Color { RED, GREEN, BLUE }
+    public static int of(int n) {
+        switch (Color.values()[n % 3]) {
+            case RED: return 0;
+            default: return 0;
+        }
+    }
+}
+";
+
 /// The input is a JSON string (`\"12\"`) for the classifier, or a number for `Fragile`.
 const HARNESS: &str = "\
 package demo;
@@ -88,7 +103,8 @@ public class Harness {
     public static String handle(String input) {
         if (input.startsWith(\"\\\"\")) return \"\\\"\" + Target.classify(input.substring(1, input.length() - 1)) + \"\\\"\";
         System.out.println(\"noise the protocol must not see\");
-        return String.valueOf(Fragile.twice(Integer.parseInt(input.trim())));
+        int n = Integer.parseInt(input.trim());
+        return String.valueOf(Fragile.twice(n) + Shade.of(n));
     }
 }
 ";
@@ -151,6 +167,7 @@ fn setup(dir: &Path, jars: &Jars) {
     std::fs::write(dir.join("src/demo/Target.java"), TARGET).unwrap();
     std::fs::write(dir.join("src/demo/Fragile.java"), FRAGILE).unwrap();
     std::fs::write(dir.join("src/demo/Harness.java"), HARNESS).unwrap();
+    std::fs::write(dir.join("src/demo/Shade.java"), SHADE).unwrap();
     std::fs::write(dir.join("src/.env"), "SECRET=1\n").unwrap();
     javac(
         &[
@@ -159,6 +176,7 @@ fn setup(dir: &Path, jars: &Jars) {
             "src/demo/Target.java",
             "src/demo/Fragile.java",
             "src/demo/Harness.java",
+            "src/demo/Shade.java",
         ],
         dir,
     );
@@ -167,13 +185,16 @@ fn setup(dir: &Path, jars: &Jars) {
     javac(&["-cp", &tools.join(":"), "-d", "glue", "glue/MapGen.java"], dir);
 }
 
-fn spawn(dir: &Path, jars: &Jars) -> Worker {
-    let java = Java::new("demo.Harness", &jars.agent, "demo.*")
-        .classpath(["classes", "glue"])
+fn java(jars: &Jars, handler: &str, classes: &str) -> WorkerSpec {
+    let java = Java::new(handler, &jars.agent, "demo.*")
+        .classpath([classes, "glue"])
         .tools(jars.tools.iter().cloned())
         .sources(["src"]);
-    let spec = WorkerSpec::java(java).cwd(dir).env(Env::clear()).state_dir(None);
-    Worker::spawn(spec).unwrap_or_else(|f| f.fail())
+    WorkerSpec::java(java).env(Env::clear()).state_dir(None)
+}
+
+fn spawn(dir: &Path, jars: &Jars) -> Worker {
+    Worker::spawn(java(jars, "demo.Harness", "classes").cwd(dir)).unwrap_or_else(|f| f.fail())
 }
 
 fn grid_data(path: &Path) -> Value {
@@ -214,7 +235,11 @@ fn each_request_runs_the_lines_of_its_probes() {
         (&long, &[4, 5, 6, 7, 10, 11, 15]),
         ("x(short)", &[4, 5, 6, 7, 10, 11, 15]),
     ];
-    for (input, lines) in cases {
+    for (i, (input, lines)) in cases.into_iter().enumerate() {
+        if i % 2 == 1 {
+            // A fresh JVM: its numbering is announced again, and must line up.
+            worker.lock().unwrap().recycle();
+        }
         let mut config = Config::default()
             .seed(1)
             .tests(1)
@@ -252,14 +277,20 @@ fn the_java_worker_reports_and_localizes() {
     let dir = dir.path();
     setup(dir, &jars);
     let mut worker = spawn(dir, &jars);
+    // After a request is answered, the agent's premain has run: a socket it opened would
+    // be held by now.
+    let _: Value = worker.call(&1).unwrap_or_else(|f| f.fail());
     let pid = worker.pid().unwrap();
-    let sockets: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+    let fds: Vec<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .unwrap()
         .flatten()
         .filter_map(|fd| std::fs::read_link(fd.path()).ok())
         .map(|link| link.display().to_string())
-        .filter(|link| link.starts_with("socket:"))
         .collect();
+    // The agent is loaded (its jar is open), so this is late enough to see its sockets.
+    let agent = jars.agent.canonicalize().unwrap().display().to_string();
+    assert!(fds.contains(&agent), "{agent} is not open: {fds:?}");
+    let sockets: Vec<&String> = fds.iter().filter(|link| link.starts_with("socket:")).collect();
     assert!(sockets.is_empty(), "the JVM holds sockets: {sockets:?}");
     let mut config = Config::default()
         .seed(5)
@@ -297,4 +328,28 @@ fn the_java_worker_reports_and_localizes() {
         .find(|f| f["path"].as_str().unwrap().ends_with("src/demo/Fragile.java"))
         .unwrap_or_else(|| panic!("{data}"));
     assert_eq!(fragile["source"][0], "package demo;", "the text below the sources is shown");
+}
+
+/// A handler that is not there, or not `public static String handle(String)`, and a
+/// classpath entry that is not there, fail the spawn (MapGen checks them), so they are
+/// never blamed on an input.
+#[test]
+fn a_wrong_setup_fails_the_spawn() {
+    let Some(jars) = ready() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    setup(dir, &jars);
+    let cases = [
+        ("demo.Missing", "classes", "the handler demo.Missing"),
+        ("demo.Target", "classes", "the handler demo.Target"),
+        ("demo.Harness", "nowhere", "the classpath entry nowhere is not a directory or a file"),
+    ];
+    for (handler, classes, why) in cases {
+        let failure = Worker::spawn(java(&jars, handler, classes).cwd(dir)).unwrap_err();
+        let text = failure.to_string();
+        assert!(text.contains("MapGen"), "{text}");
+        assert!(failure.stderr.text.contains(why), "{why}: {text}");
+    }
 }
