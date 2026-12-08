@@ -1,8 +1,8 @@
 diff --git a/crates/ephyra/src/config.rs b/crates/ephyra/src/config.rs
-index 469dd4a..a690eff 100644
+index 4f83eee..9eaf834 100644
 --- a/crates/ephyra/src/config.rs
 +++ b/crates/ephyra/src/config.rs
-@@ -560,8 +560,7 @@ impl Config {
+@@ -674,8 +674,7 @@ impl Config {
      /// Set [`signature`](Self::signature): name each failure with `f`
      /// when the property did not call [`signature`](crate::signature).
      /// Failures with the same name count as one; only matters with
@@ -13,10 +13,10 @@ index 469dd4a..a690eff 100644
      /// ```
      /// use ephyra::{check, gens, Config, TestResult};
 diff --git a/crates/ephyra/src/runner/coverage.rs b/crates/ephyra/src/runner/coverage.rs
-index a1d2469..1c84a33 100644
+index 5522fc7..ac276d6 100644
 --- a/crates/ephyra/src/runner/coverage.rs
 +++ b/crates/ephyra/src/runner/coverage.rs
-@@ -337,21 +337,9 @@ where
+@@ -524,21 +524,9 @@ where
          let neighbourhood = mix(self.report.seed, u64::MAX - 3);
          for i in 0..self.config.locate.neighbourhood as u64 {
              let mut source = Source::new(mix(neighbourhood, i), size);
@@ -40,9 +40,9 @@ index a1d2469..1c84a33 100644
 +                self.run_property(mutant, At { origin: "neighbourhood", ..at });
              }
          }
-         let panic = location.map(|l| (l.file.as_str(), l.line));
+         let coverage = &self.exec.coverage;
 diff --git a/crates/ephyra/src/runner/exec.rs b/crates/ephyra/src/runner/exec.rs
-index f5985cc..929e052 100644
+index 9c6a7cb..3368ae4 100644
 --- a/crates/ephyra/src/runner/exec.rs
 +++ b/crates/ephyra/src/runner/exec.rs
 @@ -70,8 +70,6 @@ pub(super) struct Naming {
@@ -126,10 +126,10 @@ index 3ac1adb..0c25044 100644
              return;
          }
 diff --git a/crates/ephyra/src/runner/mod.rs b/crates/ephyra/src/runner/mod.rs
-index 9047e4a..ab9cb5c 100644
+index 6e5e7d7..76d6eb4 100644
 --- a/crates/ephyra/src/runner/mod.rs
 +++ b/crates/ephyra/src/runner/mod.rs
-@@ -295,11 +295,7 @@ where
+@@ -323,11 +323,7 @@ where
          }
          sinks.extend(crate::sink::open(&crate::sink::RunInfo { property: &report.name, seed }));
          let naming = (config.failures > 1).then(|| {
@@ -143,7 +143,7 @@ index 9047e4a..ab9cb5c 100644
          #[cfg_attr(not(feature = "coverage-model"), allow(unused_mut))]
          let mut run = Run {
 diff --git a/crates/ephyra/src/runner/panic.rs b/crates/ephyra/src/runner/panic.rs
-index 8a37148..c664a6b 100644
+index 9c6ede7..47e93c0 100644
 --- a/crates/ephyra/src/runner/panic.rs
 +++ b/crates/ephyra/src/runner/panic.rs
 @@ -16,7 +16,6 @@ use std::{
@@ -171,7 +171,7 @@ index 8a37148..c664a6b 100644
      static SLOT: RefCell<Option<PanicInfo>> = const { RefCell::new(None) };
      static DEPTH: Cell<u32> = const { Cell::new(0) };
 diff --git a/crates/ephyra/src/runner/shrinking.rs b/crates/ephyra/src/runner/shrinking.rs
-index d58216b..b24a73e 100644
+index 4a77730..7cdd570 100644
 --- a/crates/ephyra/src/runner/shrinking.rs
 +++ b/crates/ephyra/src/runner/shrinking.rs
 @@ -6,7 +6,6 @@
@@ -194,7 +194,7 @@ index d58216b..b24a73e 100644
          stats::{
              cap,
              micros,
-@@ -218,23 +214,16 @@ where
+@@ -221,23 +217,16 @@ where
      }
  
      /// The built-in shrinking driver over `shrinking.minimal`; candidates are
@@ -220,7 +220,7 @@ index d58216b..b24a73e 100644
              |candidate| same_failure(exec.run(candidate, at, Some(signature)), signature),
          );
          self.report.prop_time += started.elapsed();
-@@ -242,12 +231,6 @@ where
+@@ -245,12 +234,6 @@ where
          shrinking.failure = result.failure;
          shrinking.stats = result.stats;
          shrinking.done = true;
@@ -234,10 +234,10 @@ index d58216b..b24a73e 100644
              self.report.warn(
                  "shrink_budget",
 diff --git a/crates/ephyra/src/verify/check.rs b/crates/ephyra/src/verify/check.rs
-index 7bd1126..423cf3c 100644
+index 37d7713..120f653 100644
 --- a/crates/ephyra/src/verify/check.rs
 +++ b/crates/ephyra/src/verify/check.rs
-@@ -298,18 +298,6 @@ mod tests {
+@@ -293,18 +293,6 @@ mod tests {
          assert_eq!(report.counterexample().unwrap().debug, "\"\"");
      }
  
@@ -257,10 +257,10 @@ index 7bd1126..423cf3c 100644
      fn non_finite_metrics_fail() {
          let report = __check_generator(
 diff --git a/crates/ephyra/src/verify/mod.rs b/crates/ephyra/src/verify/mod.rs
-index 34e16c1..f4ffafa 100644
+index 3e9ca3f..e89b21e 100644
 --- a/crates/ephyra/src/verify/mod.rs
 +++ b/crates/ephyra/src/verify/mod.rs
-@@ -49,7 +49,6 @@ use crate::{
+@@ -53,7 +53,6 @@ use crate::{
      runner::{
          SAMPLE_CHARS,
          cap,
@@ -268,7 +268,7 @@ index 34e16c1..f4ffafa 100644
      },
      shrink::first_candidate,
      source::mix,
-@@ -181,8 +180,7 @@ pub(crate) struct ShrinkRules<'a, T> {
+@@ -254,8 +253,7 @@ pub(crate) struct ShrinkRules<'a, T> {
  /// The shrink candidates of `value` differ from it, stay in the domain
  /// (`domain` says why a value is outside it) and follow `rules`, and the
  /// first-candidate chain from it never revisits a value and settles within
@@ -278,7 +278,7 @@ index 34e16c1..f4ffafa 100644
  pub(crate) fn shrinks<T: Debug>(
      value: &T,
      hooks: &BoxGen<T>,
-@@ -191,19 +189,14 @@ pub(crate) fn shrinks<T: Debug>(
+@@ -264,19 +262,14 @@ pub(crate) fn shrinks<T: Debug>(
  ) -> Result<usize, String> {
      let parent = format!("{value:?}");
      let mut candidates = Vec::new();
@@ -305,7 +305,7 @@ index 34e16c1..f4ffafa 100644
      let value_size = rules.size.map(|size| size(value));
      for candidate in &candidates {
          let rendered = format!("{candidate:?}");
-@@ -234,15 +227,8 @@ pub(crate) fn shrinks<T: Debug>(
+@@ -307,15 +300,8 @@ pub(crate) fn shrinks<T: Debug>(
                  cap(rendered, SAMPLE_CHARS)
              ));
          }
@@ -323,7 +323,7 @@ index 34e16c1..f4ffafa 100644
          };
          if rules.chain_in_domain
              && let Some(reason) = domain(&next)
-@@ -359,17 +345,6 @@ mod tests {
+@@ -420,17 +406,6 @@ mod tests {
          );
      }
  
