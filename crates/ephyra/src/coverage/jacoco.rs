@@ -278,7 +278,7 @@ pub(crate) fn write_exec(sessions: &[&str], classes: &[ExecClass]) -> Vec<u8> {
 /// Decode standard base64 with padding (`java.util.Base64.getEncoder()`).
 pub(crate) fn base64(text: &str) -> Result<Vec<u8>, String> {
     let text = text.as_bytes();
-    if text.len() % 4 != 0 {
+    if !text.len().is_multiple_of(4) {
         return Err(format!("its base64 is {} characters, not a multiple of 4", text.len()));
     }
     let value = |c: u8| -> Option<u32> {
@@ -293,7 +293,7 @@ pub(crate) fn base64(text: &str) -> Result<Vec<u8>, String> {
     };
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let quads = text.len() / 4;
-    for (q, quad) in text.chunks_exact(4).enumerate() {
+    for (q, quad) in text.as_chunks::<4>().0.iter().enumerate() {
         let pad =
             if q + 1 == quads { quad.iter().rev().take_while(|&&c| c == b'=').count() } else { 0 };
         if pad > 2 {
@@ -490,7 +490,7 @@ impl ProbeTable {
                     format!("class {name}: probe {p}'s map is not [method, line, ...]")
                 })?;
                 let mut set = BTreeSet::new();
-                for pair in pairs.chunks_exact(2) {
+                for pair in pairs.as_chunks::<2>().0 {
                     let (m, line) = (pair[0].as_u64(), pair[1].as_u64());
                     let method =
                         m.and_then(|m| method_lines.get(usize::try_from(m).ok()?)).ok_or_else(
