@@ -1,0 +1,24 @@
+{
+ "id": "profraw-v11-rejected",
+ "title": "A raw profile reader that knows only version 10 refuses every profile LLVM 23 (rustc 1.99 and later) writes",
+ "class": "report-coverage-source",
+ "symptom": "data-loss",
+ "issue": null,
+ "cause": "the version table of the raw profile reader had no entry for version 11 (a 19-word header and 72-byte records), so every input of an LLVM 23 child had its coverage missing; the PostgreSQL case study's parser has this bug, ephyra's never did",
+ "reported_by": "(injected, never shipped)",
+ "fixed_by": "never shipped",
+ "oracles": [
+  {
+   "target": "lib",
+   "features": "coverage",
+   "name": "coverage::profraw::tests::headers_are_read_or_refused"
+  }
+ ],
+ "regression": [
+  {
+   "target": "lib",
+   "features": "coverage",
+   "name": "coverage::profraw::tests::a_version_11_profile_from_rustc_1_100_is_read"
+  }
+ ]
+}
