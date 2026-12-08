@@ -48,7 +48,10 @@ struct Record {
 /// 22 and 3 of `/proc/<pid>/stat`, where a zombie is `Z` and a process being reaped `X`
 /// (or `x`). `None` once the process is gone.
 pub(super) fn start_time(pid: u32) -> Option<(u64, bool)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+fn parse_stat(stat: &str) -> Option<(u64, bool)> {
     // The command name, field 2, is in parentheses and may hold anything.
     let rest = &stat[stat.rfind(')')? + 1..];
     let mut fields = rest.split_ascii_whitespace();
@@ -185,6 +188,17 @@ mod tests {
         write("1", &ours);
         fs::write(dir.path().join("2"), b"not json").unwrap();
         assert!(scan(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn exited_processes_are_zombies_or_being_reaped() {
+        let line = |state: &str| format!("42 (a) b) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0");
+        assert_eq!(parse_stat(&line("S")), Some((777, false)));
+        assert_eq!(parse_stat(&line("R")), Some((777, false)));
+        for exited in ["Z", "X", "x"] {
+            assert_eq!(parse_stat(&line(exited)), Some((777, true)), "{exited}");
+        }
+        assert_eq!(parse_stat("42 (no close"), None);
     }
 
     #[test]
