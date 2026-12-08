@@ -49,11 +49,13 @@
 //! coverage of every later input of that worker process missing, since its numbering
 //! can no longer be followed. Counts saturate; without `counts`, a counter is hit at
 //! most once per input. The table stops growing at [`WireLimits`] (by default a
-//! million counters, 100 000 files and 64 MiB of function names), with a warning;
-//! hits on what it refused are dropped. One worker process may number at most twice those limits (what the table
-//! refused and what it sent twice count too), and no function may span more than
-//! 65 536 lines or name a line twice: past that its numbering is lost. File contents reach the grid only through a
-//! reader the worker installs (see `WorkerSpec::source_roots`).
+//! million counters and 100 000 files) or at 64 MiB of function names (fixed), with
+//! a warning; hits on what it refused are dropped. One worker process may number at
+//! most twice those limits (what the table refused and what it sent twice count
+//! too), and no function may span more than 65 536 lines or name a line twice (a
+//! worker merges statements that share a line): past that its numbering is lost.
+//! File contents reach the grid only through a reader the worker installs (see
+//! `WorkerSpec::source_roots`).
 
 use std::{
     collections::{
@@ -119,7 +121,6 @@ impl WireLimits {
 
 type Reader = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// The functions of a table by (file, name): their lines and counters.
 /// (file id, name, lines) to the table's counters for that function.
 type Interned = HashMap<(usize, String, Vec<u32>), Range<usize>>;
 
@@ -426,10 +427,12 @@ impl State {
         if !self.full_noted {
             self.full_noted = true;
             self.notes.push(format!(
-                "the coverage table is full ({} counters in {} files, limits {} and {}); code \
-                 the worker reported after that is not tracked",
+                "the coverage table is full ({} counters in {} files and {} bytes of names, \
+                 limits {}, {} and {MAX_NAME_BYTES}); code the worker reported after that is \
+                 not tracked",
                 self.table.counters(),
                 self.files.len(),
+                self.name_bytes,
                 self.limits.counters,
                 self.limits.files
             ));
@@ -691,6 +694,29 @@ mod tests {
         wire.begin_case();
         wire.reply(Some(&json!({"cov": {"files": ["/a.py"]}})));
         assert!(matches!(wire.end_case(), CaseCoverage::Missing(_)));
+    }
+
+    /// Function names fill the table too; a line named twice loses the numbering.
+    #[test]
+    fn names_are_capped_and_lines_distinct() {
+        let wire = WireCoverage::new();
+        let name = "n".repeat(MAX_NAME);
+        let fit = MAX_NAME_BYTES / MAX_NAME;
+        wire.reply(Some(&json!({"cov": {"files": ["/a.py"]}})));
+        for chunk in (0..fit + 1).collect::<Vec<_>>().chunks(4096) {
+            let t: Vec<_> = chunk.iter().map(|&i| json!([0, name, [i + 1]])).collect();
+            wire.reply(Some(&json!({"cov": {"t": t}})));
+        }
+        assert_eq!(wire.model().functions().len(), fit);
+        let health = wire.health();
+        assert!(health.len() == 1 && health[0].contains("bytes of names"), "{health:?}");
+        let wire = WireCoverage::new();
+        wire.begin_case();
+        wire.reply(Some(&json!({"cov": {"files": ["/a.py"], "t": [[0, "a::f", [3, 4, 4]]]}})));
+        match wire.end_case() {
+            CaseCoverage::Missing(why) => assert!(why.contains("a line twice"), "{why}"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Without counts, a line two requests of one input ran is hit once.
