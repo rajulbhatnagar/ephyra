@@ -41,14 +41,18 @@
 //!
 //! # What is checked
 //!
-//! The worker is not trusted. Its file and function names are shown escaped (control
-//! and bidirectional-override characters), and are limited to 4096 and 1024 bytes.
+//! The worker is not trusted. Its file and function names are shown escaped (control,
+//! bidirectional and invisible format characters), and are limited to 4096 and 1024
+//! bytes.
 //! A counter outside its table, a count that is not a whole number, or a malformed
 //! hit makes that input's coverage missing; a malformed table addition makes the
 //! coverage of every later input of that worker process missing, since its numbering
-//! can no longer be followed. Counts saturate. The table stops growing at
-//! [`WireLimits`] (by default a million counters and 100 000 files), with a warning;
-//! hits on what it refused are dropped. File contents reach the grid only through a
+//! can no longer be followed. Counts saturate; without `counts`, a counter is hit at
+//! most once per input. The table stops growing at [`WireLimits`] (by default a
+//! million counters and 100 000 files), with a warning; hits on what it refused are
+//! dropped. One worker process may number at most twice those limits (what the table
+//! refused and what it sent twice count too), and no function may span more than
+//! 65 536 lines: past that its numbering is lost. File contents reach the grid only through a
 //! reader the worker installs (see `WorkerSpec::source_roots`).
 
 use std::{
@@ -85,6 +89,8 @@ const MAX_PATH: usize = 4096;
 const MAX_NAME: usize = 1024;
 /// The longest source name a worker may send, in bytes.
 const MAX_SOURCE_NAME: usize = 64;
+/// The most lines one function may span, first to last: the grid shows each.
+const MAX_SPAN: u32 = 1 << 16;
 
 /// How large a [`WireCoverage`] table may grow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,9 +281,12 @@ impl State {
         if let Some(hits) = cov.get("h") {
             match self.hits(hits) {
                 Ok(hits) => {
+                    let counts = self.info.has_counts;
                     for (counter, count) in hits {
                         let slot = self.pending.entry(counter).or_default();
-                        *slot = slot.saturating_add(count);
+                        // Without counts, a line two requests of one input ran is
+                        // still hit once.
+                        *slot = if counts { slot.saturating_add(count) } else { 1 };
                     }
                 },
                 Err(why) => self.miss(why),
@@ -312,6 +321,10 @@ impl State {
                 let file = file.as_str().ok_or("a file name that is not a string")?;
                 if file.len() > MAX_PATH {
                     return Err(format!("a file name longer than {MAX_PATH} bytes"));
+                }
+                let most = self.limits.files.saturating_mul(2);
+                if self.process.files.len() >= most {
+                    return Err(format!("more than {most} files from one worker"));
                 }
                 let file = clean(file, MAX_PATH);
                 let room = self.files.contains(&file) || self.files.len() < self.limits.files;
@@ -349,8 +362,15 @@ impl State {
                 .map(|l| l.as_u64().and_then(|l| u32::try_from(l).ok()).filter(|&l| l > 0))
                 .collect::<Option<_>>()
                 .ok_or("a line that is not a number from 1 to 2^32 - 1")?;
-            if lines.is_empty() {
+            let (Some(&first), Some(&last)) = (lines.iter().min(), lines.iter().max()) else {
                 return Err("a function with no lines".to_string());
+            };
+            if last - first >= MAX_SPAN {
+                return Err(format!("a function spanning more than {MAX_SPAN} lines"));
+            }
+            let most = self.limits.counters.saturating_mul(2);
+            if self.process.counters.len().saturating_add(lines.len()) > most {
+                return Err(format!("more than {most} counters from one worker"));
             }
             let counters = match file {
                 Some(file) => self.intern(file, clean(name, MAX_NAME), lines.clone()),
@@ -435,15 +455,24 @@ fn location(at: &Value) -> Option<(String, u32)> {
 pub(crate) fn clean(text: &str, max: usize) -> String {
     let mut out = String::with_capacity(text.len().min(max));
     for c in text.chars() {
-        let bidi = matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-        if c.is_control() || bidi {
-            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        // Bidirectional marks and overrides, invisible format characters, line and
+        // paragraph separators.
+        let format = matches!(
+            c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        );
+        let mut buf = [0; 4];
+        let escaped;
+        let piece: &str = if c.is_control() || format {
+            escaped = format!("\\u{{{:x}}}", c as u32);
+            &escaped
         } else {
-            out.push(c);
-        }
-        if out.len() >= max {
+            c.encode_utf8(&mut buf)
+        };
+        if out.len() + piece.len() > max {
             break;
         }
+        out.push_str(piece);
     }
     out
 }
@@ -607,7 +636,52 @@ mod tests {
         assert_eq!(wire.begin_case().hits(), [(0, 1)], "hits on refused code are dropped");
         assert_eq!(wire.health().len(), 1, "{:?}", wire.health());
         assert_eq!(clean("a\u{202e}b", 100), "a\\u{202e}b");
+        assert_eq!(clean("a\u{2028}\u{feff}", 100), "a\\u{2028}\\u{feff}");
         assert_eq!(clean("abcdef", 3), "abc");
+        assert_eq!(clean("ab\n", 4), "ab", "an escape that does not fit is cut whole");
+        assert_eq!(clean("aé", 2), "a", "so is a character");
+    }
+
+    /// What one worker process numbers is bounded too, whatever it sends again.
+    #[test]
+    fn a_worker_that_numbers_without_end_is_lost() {
+        let wire = WireCoverage::with_limits(WireLimits::new(4, 2));
+        wire.reply(Some(&table()));
+        for _ in 0..4 {
+            wire.reply(Some(&json!({"cov": {"t": [[0, "a::g", [5]]]}})));
+        }
+        wire.begin_case();
+        wire.reply(Some(&json!({"cov": {"t": [[0, "a::g", [5]]]}})));
+        match wire.end_case() {
+            CaseCoverage::Missing(why) => assert!(why.contains("more than 8 counters"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let wire = WireCoverage::new();
+        wire.begin_case();
+        wire.reply(Some(
+            &json!({"cov": {"files": ["/a.py"], "t": [[0, "a::f", [1, 4_000_000_000u32]]]}}),
+        ));
+        match wire.end_case() {
+            CaseCoverage::Missing(why) => assert!(why.contains("spanning more than"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        let wire = WireCoverage::with_limits(WireLimits::new(4, 1));
+        wire.reply(Some(&json!({"cov": {"files": ["/a.py", "/a.py"]}})));
+        wire.begin_case();
+        wire.reply(Some(&json!({"cov": {"files": ["/a.py"]}})));
+        assert!(matches!(wire.end_case(), CaseCoverage::Missing(_)));
+    }
+
+    /// Without counts, a line two requests of one input ran is hit once.
+    #[test]
+    fn without_counts_a_line_is_hit_once_per_input() {
+        let wire = WireCoverage::new();
+        wire.reply(Some(&json!({"cov": {"source": {"counts": false}}})));
+        wire.reply(Some(&table()));
+        wire.begin_case();
+        wire.reply(Some(&json!({"cov": {"h": [[0, 1], [1, 1]]}})));
+        wire.reply(Some(&json!({"cov": {"h": [[0, 1]]}})));
+        assert_eq!(hits(wire.end_case()), [(0, 1), (1, 1)]);
     }
 
     #[test]

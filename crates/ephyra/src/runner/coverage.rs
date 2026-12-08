@@ -58,8 +58,12 @@ pub(super) struct CoverageState {
     /// Inputs whose coverage the source lost, and why the first one was.
     missing: u64,
     first_missing: Option<String>,
-    /// Where, by the source, the first failure observed failed.
+    /// Where, by the source, the latest input failing like the first failed:
+    /// the minimal one once shrinking ends.
     failed_at: Option<(String, u32)>,
+    /// Fault localization has begun: `failed_at` is the minimal input's and
+    /// stays so.
+    pub(super) prior_fixed: bool,
     /// The source's model once changed other than by growing.
     regrown: bool,
 }
@@ -142,19 +146,29 @@ impl CoverageState {
         result: &Result<Outcome, PanicInfo>,
         want_lines: bool,
     ) -> Covered {
+        let Some(before) = before else {
+            return Covered::default();
+        };
+        // Before the input's coverage is read, which may be missing: a first
+        // failure whose coverage was lost is still the failure the spectrum
+        // follows.
+        let row = self.row(result);
         let delta = match before {
-            None => return Covered::default(),
-            Some(Before::InProcess(before)) => {
+            Before::InProcess(before) => {
                 let Some(tracker) = self.tracker.as_ref() else {
                     return Covered::default();
                 };
                 in_process::end(before, tracker.window())
             },
-            Some(Before::Source) => {
+            Before::Source => {
                 let Some(source) = self.source.clone() else {
                     return Covered::default();
                 };
                 let case = source.0.end_case();
+                // A failure like the first moves the prior to where it failed.
+                if row == Some(true) && !self.prior_fixed {
+                    self.failed_at = source.0.failure_location();
+                }
                 self.follow_growth();
                 match case {
                     CaseCoverage::Hits(delta) => delta,
@@ -180,30 +194,27 @@ impl CoverageState {
         let lines = want_lines
             .then(|| crate::coverage::lines_hit(model, &observation.delta, tracker.selected()))
             .flatten();
-        if let Some(spectrum) = self.spectrum.as_mut() {
-            match Signature::of(result) {
-                None => {
-                    if matches!(result, Ok(Outcome::Pass)) {
-                        spectrum.observe(model, &observation.delta, false);
-                    }
-                },
-                Some(signature) => {
-                    let same = match &self.signature {
-                        Some(first) => *first == signature,
-                        None => {
-                            self.signature = Some(signature);
-                            self.failed_at =
-                                self.source.as_ref().and_then(|s| s.0.failure_location());
-                            true
-                        },
-                    };
-                    if same {
-                        spectrum.observe(model, &observation.delta, true);
-                    }
-                },
-            }
+        if let (Some(spectrum), Some(failing)) = (self.spectrum.as_mut(), row) {
+            spectrum.observe(model, &observation.delta, failing);
         }
         Covered { novelty: observation.novelty + u32::from(target_hit), lines }
+    }
+
+    /// The spectrum row an input with `result` gives: `Some(false)` when it
+    /// passed, `Some(true)` when it failed like the first failure (which it
+    /// may be: then its signature is kept), `None` otherwise or without a
+    /// spectrum.
+    fn row(&mut self, result: &Result<Outcome, PanicInfo>) -> Option<bool> {
+        self.spectrum.as_ref()?;
+        let Some(signature) = Signature::of(result) else {
+            return matches!(result, Ok(Outcome::Pass)).then_some(false);
+        };
+        match &self.signature {
+            Some(first) if *first != signature => return None,
+            Some(_) => {},
+            None => self.signature = Some(signature),
+        }
+        Some(true)
     }
 
     /// Whether fault localization can say anything: there is a spectrum, and
@@ -501,6 +512,9 @@ where
         at: At,
         location: Option<&Location>,
     ) {
+        // The last input that failed like the first was the minimal one: its
+        // location is the source's prior, whatever the neighbours do.
+        self.exec.coverage.prior_fixed = true;
         // Passing and failing neighbours of the minimal input sharpen the
         // spectrum where it matters.
         let neighbourhood = mix(self.report.seed, u64::MAX - 3);

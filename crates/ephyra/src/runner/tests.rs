@@ -1249,3 +1249,172 @@ fn a_generator_panic_after_failures_is_a_warning() {
     assert!(report.abort.is_some());
     assert!(report.health.iter().any(|w| w.kind == "aborted"), "{report}");
 }
+
+/// A coverage source the property itself scripts: one function per line of `m.py`
+/// (`m::l1` on line 1, and so on), the failure's location and lost coverage, per
+/// input.
+#[cfg(feature = "coverage-model")]
+mod scripted_source {
+    use std::sync::{
+        Arc,
+        Mutex,
+    };
+
+    use crate::{
+        Config,
+        check,
+        config::SourceHandle,
+        coverage::{
+            CaseCoverage,
+            CoverageSource,
+            LineTable,
+            Model,
+            SourceInfo,
+            model::Delta,
+        },
+        gens,
+    };
+
+    const LINES: [u32; 5] = [1, 5, 6, 7, 9];
+
+    fn counter(line: u32) -> (usize, u64) {
+        (LINES.iter().position(|&l| l == line).unwrap(), 1)
+    }
+
+    #[derive(Default)]
+    struct Case {
+        lines: Vec<u32>,
+        missing: bool,
+        at: Option<(String, u32)>,
+        last_at: Option<(String, u32)>,
+    }
+
+    struct Scripted {
+        model: Arc<Model>,
+        case: Mutex<Case>,
+    }
+
+    impl Scripted {
+        fn new() -> Arc<Self> {
+            let mut table = LineTable::new();
+            for line in LINES {
+                table.add("m.py", &format!("m::l{line}"), &[line]);
+            }
+            Arc::new(Scripted { model: table.model(), case: Mutex::new(Case::default()) })
+        }
+
+        fn ran(&self, lines: &[u32], at: Option<u32>, missing: bool) {
+            let mut case = self.case.lock().unwrap();
+            case.lines.extend_from_slice(lines);
+            case.at = at.map(|line| ("m.py".to_string(), line));
+            case.missing |= missing;
+        }
+    }
+
+    impl CoverageSource for Scripted {
+        fn info(&self) -> SourceInfo {
+            SourceInfo::new("scripted (lines)")
+        }
+
+        fn model(&self) -> Arc<Model> {
+            Arc::clone(&self.model)
+        }
+
+        fn start_run(&self) {}
+
+        fn begin_case(&self) -> Delta {
+            let mut case = self.case.lock().unwrap();
+            let outside = std::mem::take(&mut case.lines);
+            case.missing = false;
+            Delta::new(outside.into_iter().map(counter))
+        }
+
+        fn end_case(&self) -> CaseCoverage {
+            let mut case = self.case.lock().unwrap();
+            case.last_at = case.at.take();
+            let lines = std::mem::take(&mut case.lines);
+            if std::mem::take(&mut case.missing) {
+                return CaseCoverage::Missing("lost".into());
+            }
+            CaseCoverage::Hits(Delta::new(lines.into_iter().map(counter)))
+        }
+
+        fn failure_location(&self) -> Option<(String, u32)> {
+            self.case.lock().unwrap().last_at.clone()
+        }
+    }
+
+    fn config(source: &Arc<Scripted>, seed: u64) -> Config {
+        Config::default()
+            .seed(seed)
+            .tests(300)
+            .no_regressions()
+            .coverage_source(SourceHandle::new(Arc::clone(source) as _))
+    }
+
+    fn suspect_of(report: &crate::Report, line: u32) -> Option<&crate::coverage::locate::Suspect> {
+        let locate = report.locate.as_ref().expect("fault localization");
+        locate.suspects.iter().find(|s| s.start_line <= line && line <= s.end_line)
+    }
+
+    /// The source's prior is where the minimal input failed (line 5, for 50),
+    /// not where the first failure did (line 9, for 70 and up).
+    #[test]
+    fn the_prior_is_the_minimal_inputs_location() {
+        for seed in 0..8 {
+            let source = Scripted::new();
+            let s = Arc::clone(&source);
+            let report = check(&config(&source, seed), gens::int(0u32..=100), move |x| {
+                if x < 50 {
+                    s.ran(&[1], None, false);
+                    return;
+                }
+                let line = if x >= 70 { 9 } else { 5 };
+                s.ran(&[1, line], Some(line), false);
+                panic!("big");
+            });
+            assert_eq!(report.counterexample().unwrap().debug, "50", "{report}");
+            assert!(
+                suspect_of(&report, 5).is_some_and(|s| s.panic_overlap),
+                "seed {seed}: {report}"
+            );
+            assert!(
+                suspect_of(&report, 9).is_none_or(|s| !s.panic_overlap),
+                "seed {seed}: {report}"
+            );
+        }
+    }
+
+    /// When the first failure's coverage is lost, the spectrum still follows that
+    /// failure (line 6, odd inputs), not the next one that has coverage.
+    #[test]
+    fn a_first_failure_without_coverage_is_still_the_one_localized() {
+        for seed in 0..8 {
+            let source = Scripted::new();
+            let s = Arc::clone(&source);
+            let lost = Arc::new(Mutex::new(false));
+            let report = check(&config(&source, seed), gens::int(0u32..=100), move |x| {
+                if x < 50 {
+                    s.ran(&[1], None, false);
+                    return;
+                }
+                // The first failure loses its coverage.
+                let first = !std::mem::replace(&mut *lost.lock().unwrap(), true);
+                if x % 2 == 1 {
+                    s.ran(&[1, 6], Some(6), first);
+                    panic!("odd");
+                }
+                s.ran(&[1, 7], Some(7), first);
+                panic!("even");
+            });
+            let odd =
+                report.failure.as_ref().unwrap().message.as_deref().unwrap_or("").contains("odd");
+            let (followed, other) = if odd { (6, 7) } else { (7, 6) };
+            assert!(
+                suspect_of(&report, followed).is_some_and(|s| s.ef > 0),
+                "seed {seed}: {report}"
+            );
+            assert!(suspect_of(&report, other).is_none_or(|s| s.ef == 0), "seed {seed}: {report}");
+        }
+    }
+}
