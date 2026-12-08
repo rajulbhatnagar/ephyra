@@ -931,6 +931,46 @@ mod tests {
         }
     }
 
+    /// A run over the child reports its regions: the source, its counts, no missing
+    /// input, a target in the child's code reached, and fault localization ranking
+    /// the child's function over passing and failing inputs.
+    #[test]
+    fn a_run_reports_the_childs_regions() {
+        let Some(child) = child() else {
+            return;
+        };
+        let spec = WorkerSpec::new(child).llvm_coverage(child).state_dir(None);
+        let mut worker = Worker::spawn(spec).unwrap_or_else(|f| panic!("{f}"));
+        let mut config = crate::Config::default()
+            .seed(5)
+            .tests(300)
+            .no_regressions()
+            .name("llvm_child")
+            .coverage_source(worker.coverage_source())
+            .observer(worker.observer());
+        config.coverage.targets_file = None;
+        config.coverage.filter = "child::classify".to_string();
+        config.coverage.targets = vec![crate::config::CoverageTarget::new("classify.rs", 20..=20)];
+        let chars = crate::gens::pick_from("1@.comhtpa".chars().collect());
+        let report = crate::check(&config, crate::gens::string_len(chars, 0..=8), move |s: String| {
+            let out: String = worker.call(&s).unwrap_or_else(|f| f.fail());
+            assert_ne!(out, "email", "{s:?}");
+        });
+        let text = report.to_string();
+        assert_eq!(report.status, crate::Status::Failed, "{text}");
+        let coverage = report.coverage.as_ref().expect("coverage");
+        assert_eq!(coverage.source, "llvm child (regions)", "{text}");
+        assert!(coverage.has_counts, "{text}");
+        assert_eq!(coverage.missing, Some(0), "{text}");
+        assert!(text.contains("  coverage source: llvm child (regions)\n"), "{text}");
+        assert_eq!(coverage.functions_total, 1, "the filter selects classify: {text}");
+        assert!(coverage.targets[0].hits > 0, "{text}");
+        let locate = report.locate.as_ref().expect("fault localization");
+        let top = &locate.suspects[0];
+        assert!(top.function.ends_with("classify::classify") && top.file.ends_with("classify.rs"));
+        assert!(top.start_line <= 22 && 22 <= top.end_line && top.ef > 0, "{text}");
+    }
+
     /// Coverage between bracketed inputs is the run's: what an unbracketed call ran
     /// comes back from `begin_case`, and is not in the next input's delta.
     #[test]
