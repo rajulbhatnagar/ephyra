@@ -67,30 +67,32 @@ mod contract {
         },
     };
 
-    use ephyra::{
-        Config,
-        Source,
-        check,
-        gens,
-        worker::{
-            Env,
-            Exit,
-            FailureKind,
-            Restart,
-            Stopped,
-            Worker,
-            WorkerFailure,
-            WorkerSpec,
-            seed_of,
+    use {
+        ephyra::{
+            Config,
+            Source,
+            check,
+            gens,
+            worker::{
+                Env,
+                Exit,
+                FailureKind,
+                Restart,
+                Stopped,
+                Worker,
+                WorkerFailure,
+                WorkerSpec,
+                seed_of,
+            },
         },
-    };
-    use serde::{
-        Deserialize,
-        Serialize,
-    };
-    use serde_json::{
-        Value,
-        json,
+        serde::{
+            Deserialize,
+            Serialize,
+        },
+        serde_json::{
+            Value,
+            json,
+        },
     };
 
     const TIMEOUT: Duration = Duration::from_secs(1);
@@ -116,6 +118,8 @@ mod contract {
         Env,
         /// Reply with the id plus one.
         WrongId,
+        /// Reply with the id and no output.
+        NoOutput,
         /// Write a line that is not JSON.
         NotJson,
         /// Reply with a line of exactly this many bytes.
@@ -181,14 +185,18 @@ mod contract {
         let started = Instant::now();
         println!("worker_contract: seed {seed}");
         type Test = (&'static str, fn(u64));
-        let tests: [Test; 9] = [
+        let tests: [Test; 10] = [
             ("a worker failure is reported as exactly what the worker did", scripts),
             ("every kind of failure has a panic site of its own", distinct_sites),
             ("a worker that dies on start is reported by the process asked", dies_on_start),
             ("a parent killed with SIGKILL takes its hanging worker", parent_killed),
             ("restarts follow the policy, and stops are graceful", restarts),
             ("relative paths are this process's", relative_paths),
-            ("a death or stray output after a reply gives one verdict, fast or slow", death_after_reply),
+            ("a worker that can no longer reply is not waited on", cannot_reply),
+            (
+                "a death or stray output after a reply gives one verdict, fast or slow",
+                death_after_reply,
+            ),
             ("seeds ignore map order, and not set order", seeds),
             ("a property over a worker shrinks within one kind of failure", shrinks),
         ];
@@ -242,6 +250,7 @@ mod contract {
             Action::Deadline => Expect::Reply(json!(limit.as_millis() as u64)),
             Action::Env => Expect::Reply(json!(env_keys)),
             Action::WrongId => Expect::Protocol("its reply has id"),
+            Action::NoOutput => Expect::Protocol("its reply has no output"),
             Action::NotJson => Expect::Protocol("its reply is not a JSON object"),
             Action::Line(len) if *len <= MAX_MESSAGE => {
                 Expect::Reply(json!("x".repeat(len - line_overhead(id))))
@@ -258,11 +267,14 @@ mod contract {
     }
 
     /// Whether a failure is retried on a fresh worker when the worker had answered before:
-    /// a crash or a protocol error of the exchange, not an output of the wrong type.
+    /// a crash or a protocol error that may come from before the request, not a reply
+    /// with the request's id (no output, or an output of the wrong type).
     fn retried(expected: &Expect) -> bool {
         match expected {
             Expect::Crashed(_) => true,
-            Expect::Protocol(detail) => *detail != "does not have the expected type",
+            Expect::Protocol(detail) => {
+                !["does not have the expected type", "its reply has no output"].contains(detail)
+            },
             Expect::Reply(_) | Expect::TimedOut(_) => false,
         }
     }
@@ -369,6 +381,7 @@ mod contract {
             (3, 17),
             (4, 18),
             (1, 19),
+            (2, 20),
         ]);
         match pick {
             0 => Action::Reply(g.int(-1000i64..=1000)),
@@ -399,7 +412,8 @@ mod contract {
             16 => Action::CloseStdout,
             17 => Action::IgnoreEof(g.int(0i64..=9)),
             18 => Action::ReplyThenStray(g.int(0i64..=9)),
-            _ => Action::ReplyThenClose(g.int(0i64..=9)),
+            19 => Action::ReplyThenClose(g.int(0i64..=9)),
+            _ => Action::NoOutput,
         }
     }
 
@@ -465,8 +479,8 @@ mod contract {
 
     fn run_script(tail: usize, steps: &[Step]) -> Result<(), String> {
         let dir = tempfile::tempdir().unwrap();
-        let mut w = Worker::spawn(spec(dir.path()).stderr_tail(tail))
-            .map_err(|f| format!("spawn: {f}"))?;
+        let mut w =
+            Worker::spawn(spec(dir.path()).stderr_tail(tail)).map_err(|f| format!("spawn: {f}"))?;
         let env_keys = allowed_env();
         let mut now = Incarnation::fresh();
         let mut spawns = 1;
@@ -793,6 +807,9 @@ mod contract {
                         keys.sort();
                         out.write_all(reply(json!(keys)).as_bytes()).unwrap();
                     },
+                    Action::NoOutput => {
+                        out.write_all(format!("{}\n", json!({"id": id})).as_bytes()).unwrap();
+                    },
                     Action::WrongId => {
                         let line = format!("{}\n", json!({"id": id + 1, "output": 0}));
                         out.write_all(line.as_bytes()).unwrap();
@@ -945,9 +962,8 @@ mod contract {
     /// process it was sent to, never an earlier one's.
     fn dies_on_start(_seed: u64) {
         let dir = tempfile::tempdir().unwrap();
-        let spec = spec(dir.path()).env(
-            Env::clear().set("SCRIPT_STARTUP", "die").set("LLVM_PROFILE_FILE", "/dev/null"),
-        );
+        let spec = spec(dir.path())
+            .env(Env::clear().set("SCRIPT_STARTUP", "die").set("LLVM_PROFILE_FILE", "/dev/null"));
         let mut w = Worker::spawn(spec).unwrap();
         for call in 0..40 {
             let step = Step { stderr: Vec::new(), action: Action::Reply(0), wait: false };
@@ -1024,12 +1040,24 @@ mod contract {
         let ignore = Step { stderr: Vec::new(), action: Action::IgnoreEof(1), wait: false };
         let _: Value = w.call(&ignore).unwrap();
         let _: Value = w.call(&echo).unwrap();
-        assert!(w.warnings().len() == 1 && w.warnings()[0].contains("was killed"), "{:?}", w.warnings());
-        let crash = Step { stderr: Vec::new(), action: Action::ReplyThenCrash(1, libc::SIGSEGV), wait: false };
+        assert!(
+            w.warnings().len() == 1 && w.warnings()[0].contains("was killed"),
+            "{:?}",
+            w.warnings()
+        );
+        let crash = Step {
+            stderr: Vec::new(),
+            action: Action::ReplyThenCrash(1, libc::SIGSEGV),
+            wait: false,
+        };
         let _: Value = w.call(&crash).unwrap();
         wait_until_dead(w.pid().unwrap()).unwrap();
         let _: Value = w.call(&echo).unwrap();
-        assert!(w.warnings().len() == 2 && w.warnings()[1].contains("SIGSEGV"), "{:?}", w.warnings());
+        assert!(
+            w.warnings().len() == 2 && w.warnings()[1].contains("SIGSEGV"),
+            "{:?}",
+            w.warnings()
+        );
         drop(w);
         // A stopped worker starts again at the next call.
         let mut w = Worker::spawn(spec(dir.path())).unwrap();
@@ -1082,6 +1110,33 @@ mod contract {
         }
     }
 
+    /// A worker that closes its stdout without replying is given a second to exit, not
+    /// the call's whole limit, on a fresh worker and on a warm one (whose request goes
+    /// again to a fresh worker); a reply with the request's id and no output is blamed at
+    /// once, warm or not.
+    fn cannot_reply(_seed: u64) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = Worker::spawn(spec(dir.path()).timeout(Duration::from_secs(30))).unwrap();
+        let step = |action| Step { stderr: Vec::new(), action, wait: false };
+        let t = Instant::now();
+        let f = w.call::<_, Value>(&step(Action::CloseStdout)).unwrap_err();
+        let detail = format!("{:?}", f.kind);
+        assert!(detail.contains("closed its stdout without replying"), "{detail}");
+        assert!(detail.contains("had not exited 1000 ms later"), "{detail}");
+        assert!(t.elapsed() < Duration::from_secs(5), "waited {:?}", t.elapsed());
+        let _: i64 = w.call(&step(Action::Reply(1))).unwrap();
+        let t = Instant::now();
+        let f = w.call::<_, Value>(&step(Action::CloseStdout)).unwrap_err();
+        assert!(matches!(f.kind, FailureKind::Protocol { .. }), "{f}");
+        assert_eq!((f.request, f.served), (4, 0), "{f}");
+        assert!(t.elapsed() < Duration::from_secs(8), "waited {:?}", t.elapsed());
+        let _: i64 = w.call(&step(Action::Reply(1))).unwrap();
+        let spawns = w.stats().spawns;
+        let f = w.call::<_, Value>(&step(Action::NoOutput)).unwrap_err();
+        assert_eq!((f.request, f.served, w.stats().spawns), (6, 1, spawns), "{f}");
+        assert!(w.warnings().is_empty(), "{:?}", w.warnings());
+    }
+
     /// A relative program run from a relative working directory starts.
     fn relative_paths(_seed: u64) {
         // From inside a scratch directory (this process is single-threaded here).
@@ -1099,7 +1154,9 @@ mod contract {
         let mut perms = fs::metadata(&script).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         fs::set_permissions(&script, perms).unwrap();
-        let spec = WorkerSpec::new("./w.sh").cwd(&name).state_dir(Some(PathBuf::from(&name).join("workers")));
+        let spec = WorkerSpec::new("./w.sh")
+            .cwd(&name)
+            .state_dir(Some(PathBuf::from(&name).join("workers")));
         let mut w = Worker::spawn(spec).unwrap_or_else(|f| panic!("{f}"));
         let got: i64 = w.call(&0).unwrap_or_else(|f| panic!("{f}"));
         // The records stay where they were put, though the working directory changes.

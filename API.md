@@ -360,7 +360,7 @@ on stdout: `{"id":1,"seed":...,"deadline_ms":...,"input":...}` in,
 | `WorkerSpec::env(Env::clear().pass([..]).set(k, v))` | The environment: cleared by default, plus `PATH` |
 | `.timeout`, `.startup_timeout`, `.grace`, `.stderr_tail`, `.max_message`, `.state_dir` | Limits and where live workers are recorded |
 | `.restart(Restart::AfterWorkerFailure / EveryN(n) / EveryCase)`, `worker.recycle()` | When a fresh worker is started |
-| `worker.warnings()`, `worker.stats()`, `worker.leftovers()` | Deaths between requests, counts, workers an earlier run left |
+| `worker.warnings()`, `worker.stats()`, `worker.leftovers()` | What was not blamed on an input (deaths or stray output between requests, a failure a fresh worker did not repeat), counts, workers an earlier run left |
 | `worker::seed_of(&input)` | The request's `seed`: FNV-1a over the canonical JSON |
 
 ## The `ephyra` command

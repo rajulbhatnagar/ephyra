@@ -65,64 +65,73 @@ fn alive(pid: u32, start: u64) -> bool {
     start_time(pid) == Some((start, false))
 }
 
-/// Whether `dir` is a directory itself, not a symlink to one, and so is every component
-/// of it below `base` (the working directory at spawn) when it lies there: records are
-/// never written through a link someone planted.
-fn real_dir(dir: &Path, base: &Path) -> bool {
+/// Whether `dir` can hold records. Given relative by the spec (`base` is then the working
+/// directory at spawn), it must be a directory itself, not a symlink to one, and so must
+/// every component of it below `base`: records are never written through a link someone
+/// planted in the tree. An absolute directory is the spec's choice, links and all.
+fn real_dir(dir: &Path, base: Option<&Path>) -> bool {
     let is_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
-    if let Ok(below) = dir.strip_prefix(base) {
-        let mut at = base.to_path_buf();
-        for part in below.components() {
-            at.push(part);
-            if !is_dir(&at) {
-                return false;
-            }
+    let Some((base, below)) = base.and_then(|b| Some((b, dir.strip_prefix(b).ok()?))) else {
+        return fs::metadata(dir).is_ok_and(|m| m.is_dir());
+    };
+    let mut at = base.to_path_buf();
+    for part in below.components() {
+        at.push(part);
+        if !is_dir(&at) {
+            return false;
         }
     }
-    is_dir(dir)
+    true
 }
 
-/// Create the state directory `dir` if it is missing, and say whether it can hold
-/// records. Below `base`, each missing component is made one at a time, after the ones
-/// above it were found to be real directories, so nothing is created through a link.
-pub(super) fn prepare(dir: &Path, base: &Path) -> bool {
-    match dir.strip_prefix(base) {
-        Ok(below) => {
+/// Create the state directory `dir` if it is missing, or say why it cannot hold records.
+/// Below `base` (see [`real_dir`]), each missing component is made one at a time, after
+/// the ones above it were found to be real directories, so nothing is made through a
+/// link.
+pub(super) fn prepare(dir: &Path, base: Option<&Path>) -> Result<(), String> {
+    let made =
+        |at: &Path, error: std::io::Error| format!("{} could not be made: {error}", at.display());
+    match base.and_then(|b| Some((b, dir.strip_prefix(b).ok()?))) {
+        Some((base, below)) => {
             let mut at = base.to_path_buf();
             for part in below.components() {
                 at.push(part);
                 match fs::symlink_metadata(&at) {
                     Ok(m) if m.file_type().is_dir() => {},
-                    Ok(_) => return false,
+                    Ok(m) if m.file_type().is_symlink() => {
+                        return Err(format!("{} is a symlink", at.display()));
+                    },
+                    Ok(_) => return Err(format!("{} is not a directory", at.display())),
                     // mkdir does not follow a link planted since: it fails on it.
                     Err(_) => {
-                        if fs::create_dir(&at).is_err() && !real_dir(&at, base) {
-                            return false;
+                        if let Err(error) = fs::create_dir(&at)
+                            && !real_dir(&at, Some(base))
+                        {
+                            return Err(made(&at, error));
                         }
                     },
                 }
             }
         },
-        // An absolute directory elsewhere, as the spec chose it.
-        Err(_) => {
-            let _ = fs::create_dir_all(dir);
-        },
+        None => fs::create_dir_all(dir).map_err(|error| made(dir, error))?,
     }
-    real_dir(dir, base)
+    if real_dir(dir, base) {
+        Ok(())
+    } else {
+        Err(format!("{} is not a directory of its own", dir.display()))
+    }
 }
 
-/// Write the record of worker `pid` in `dir`, which [`prepare`] made; its path, if that
-/// worked. A worker without a record
+/// Write the record of worker `pid` in `dir`; its path, if that worked. A worker without a record
 /// is still torn down; only the leftover report misses it. The file is created anew,
 /// never opened through a symlink or onto a FIFO.
-pub(super) fn record(dir: &Path, base: &Path, pid: u32) -> Option<PathBuf> {
+pub(super) fn record(dir: &Path, base: Option<&Path>, pid: u32) -> Option<PathBuf> {
     let (start, _) = start_time(pid)?;
     let me = std::process::id();
     let (parent_start, _) = start_time(me)?;
     let record = Record { pid, start, parent: me, parent_start };
-    if !real_dir(dir, base) {
-        return None;
-    }
+    // Made again if it was removed during the run.
+    prepare(dir, base).ok()?;
     let path = dir.join(pid.to_string());
     let create = || {
         fs::OpenOptions::new()
@@ -140,7 +149,7 @@ pub(super) fn record(dir: &Path, base: &Path, pid: u32) -> Option<PathBuf> {
 
 /// Report the leftovers recorded in `dir`, and delete the records of workers that are
 /// gone. Only files named by a number are looked at, and at most 4 KiB of each is read.
-pub(super) fn scan(dir: &Path, base: &Path) -> Vec<Leftover> {
+pub(super) fn scan(dir: &Path, base: Option<&Path>) -> Vec<Leftover> {
     if !real_dir(dir, base) {
         return Vec::new();
     }
@@ -206,22 +215,23 @@ mod tests {
         let other = dir.path().join("other");
         fs::create_dir(&other).unwrap();
         fs::write(other.join(me.to_string()), serde_json::to_vec(&ours).unwrap()).unwrap();
-        assert_eq!(scan(&other, dir.path()).len(), 1);
+        assert_eq!(scan(&other, Some(dir.path())).len(), 1);
         assert!(other.join(me.to_string()).exists(), "a leftover is reported, not removed");
         fs::write(other.join(me.to_string()), serde_json::to_vec(&reused).unwrap()).unwrap();
-        assert!(scan(&other, dir.path()).is_empty());
+        assert!(scan(&other, Some(dir.path())).is_empty());
         assert!(!other.join(me.to_string()).exists());
-        assert!(scan(dir.path(), dir.path()).is_empty());
+        assert!(scan(dir.path(), Some(dir.path())).is_empty());
         assert!(dir.path().join(me.to_string()).exists());
         // A record under another name than its pid, or unreadable: ignored.
         write("1", &ours);
         fs::write(dir.path().join("2"), b"not json").unwrap();
-        assert!(scan(dir.path(), dir.path()).is_empty());
+        assert!(scan(dir.path(), Some(dir.path())).is_empty());
     }
 
     #[test]
     fn exited_processes_are_zombies_or_being_reaped() {
-        let line = |state: &str| format!("42 (a) b) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0");
+        let line =
+            |state: &str| format!("42 (a) b) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0");
         assert_eq!(parse_stat(&line("S")), Some((777, false)));
         assert_eq!(parse_stat(&line("R")), Some((777, false)));
         for exited in ["Z", "X", "x"] {
@@ -240,20 +250,20 @@ mod tests {
         fs::create_dir(&records).unwrap();
         // A planted link under the next pid's name: replaced by a record, the victim kept.
         std::os::unix::fs::symlink(&victim, records.join(me.to_string())).unwrap();
-        let path = record(&records, dir.path(), me).expect("a record");
+        let path = record(&records, Some(dir.path()), me).expect("a record");
         assert_eq!(fs::read(&victim).unwrap(), b"keep");
         assert!(fs::symlink_metadata(&path).unwrap().is_file());
         // A FIFO under a pid's name does not block the scan.
         let fifo = records.join("1");
         let made = std::process::Command::new("mkfifo").arg(&fifo).status();
         if made.is_ok_and(|s| s.success()) {
-            assert!(scan(&records, dir.path()).is_empty());
+            assert!(scan(&records, Some(dir.path())).is_empty());
         }
         // A state directory that is a link is not used.
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&records, &link).unwrap();
-        assert!(record(&link, dir.path(), me).is_none());
-        assert!(scan(&link, dir.path()).is_empty());
+        assert!(record(&link, Some(dir.path()), me).is_none());
+        assert!(scan(&link, Some(dir.path())).is_empty());
     }
 
     #[test]
@@ -262,15 +272,23 @@ mod tests {
         let base = dir.path();
         // Missing components are made.
         let nested = base.join("a/b/workers");
-        assert!(prepare(&nested, base));
+        assert_eq!(prepare(&nested, Some(base)), Ok(()));
         assert!(nested.is_dir());
         // A planted link above it: refused, and nothing is made through it.
         let elsewhere = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), base.join("planted")).unwrap();
-        assert!(!prepare(&base.join("planted/workers"), base));
+        let refused = prepare(&base.join("planted/workers"), Some(base)).unwrap_err();
+        assert!(refused.ends_with("planted is a symlink"), "{refused}");
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
-        // A file where a directory should be: refused.
+        // A file where a directory should be: refused, and said so.
         fs::write(base.join("file"), b"").unwrap();
-        assert!(!prepare(&base.join("file/workers"), base));
+        let refused = prepare(&base.join("file/workers"), Some(base)).unwrap_err();
+        assert!(refused.ends_with("file is not a directory"), "{refused}");
+        // An absolute directory the spec chose is used through its links.
+        assert_eq!(prepare(&base.join("planted/workers"), None), Ok(()));
+        assert!(elsewhere.path().join("workers").is_dir());
+        // A record whose directory was removed makes it again.
+        fs::remove_dir_all(&nested).unwrap();
+        assert!(record(&nested, Some(base), std::process::id()).is_some());
     }
 }

@@ -64,13 +64,17 @@
 //! writes output nobody asked for or closes its stdout is not blamed on the next input:
 //! the next call notes it in [`Worker::warnings`], starts a fresh worker and sends the
 //! request there. When that comes too late to see before the next request is written,
-//! the request fails on the old worker; so a crash or protocol error on a worker that
-//! had answered requests before is not reported at once: the same input goes once more
-//! to a fresh worker, and only a failure there is reported. If the fresh worker
+//! the request fails on the old worker; so a crash, or a protocol error other than a
+//! reply to the request itself (a line with its id but no output), on a worker that had
+//! answered requests before is not reported at once: the same input goes once more to
+//! a fresh worker, and only a failure there is reported. If the fresh worker
 //! answers, the first failure is a warning, and the call succeeds. The cost: a crash
 //! that needs the requests before it (a leak, a corrupted state) is a warning, not a
 //! failure. If the fresh worker fails differently, that is reported, and the first
 //! failure is a warning.
+//!
+//! A worker that closes its stdout, or its stdin before reading the whole request, can
+//! no longer reply: it has a second to exit (a crash) before it is a protocol error.
 //!
 //! # Processes
 //!
@@ -114,7 +118,10 @@ use std::{
         fd::AsRawFd,
         unix::process::CommandExt,
     },
-    path::PathBuf,
+    path::{
+        Path,
+        PathBuf,
+    },
     process::{
         Child,
         ChildStderr,
@@ -129,19 +136,23 @@ use std::{
     },
 };
 
-pub use failure::{
-    Exit,
-    FailureKind,
-    Tail,
-    WorkerFailure,
-    escape,
+pub use {
+    failure::{
+        Exit,
+        FailureKind,
+        Tail,
+        WorkerFailure,
+        escape,
+    },
+    leftover::Leftover,
 };
-pub use leftover::Leftover;
-use serde::{
-    Serialize,
-    de::DeserializeOwned,
+use {
+    serde::{
+        Serialize,
+        de::DeserializeOwned,
+    },
+    serde_json::Value,
 };
-use serde_json::Value;
 
 /// How often a call that waits checks whether the worker exited, when its stdout does
 /// not say so (a grandchild may hold it open).
@@ -150,9 +161,9 @@ const TICK: Duration = Duration::from_millis(5);
 /// How long the driver waits for a killed worker to be reapable before it gives up on it.
 const REAP_BOUND: Duration = Duration::from_secs(5);
 
-/// How long a call waits, once the worker's stdin is closed under a request, for the
-/// worker's exit to show.
-const BROKEN_PIPE_WAIT: Duration = Duration::from_millis(100);
+/// How long a call waits for the worker's exit to show once no reply can come: its stdin
+/// closed under the request, or its stdout closed.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
 
 /// The environment of a worker: cleared (the default) or inherited, then the variables
 /// passed through from this process, the ones set, and the ones removed, in that order.
@@ -261,9 +272,10 @@ pub struct WorkerSpec {
 
 impl WorkerSpec {
     /// Run `program`: a name looked up in `PATH`, or a path. A relative path with a
-    /// directory part is taken relative to [`cwd`](Self::cwd) when one is set. Relative
-    /// paths (`cwd`, [`state_dir`](Self::state_dir)) are resolved against this process's
-    /// working directory when the worker is spawned.
+    /// directory part is taken relative to the worker's working directory: [`cwd`](Self::cwd),
+    /// or this process's working directory at spawn when none is set. Relative paths
+    /// (`cwd`, [`state_dir`](Self::state_dir)) are resolved against this process's
+    /// working directory when the worker is spawned, and stay so after it changes.
     pub fn new(program: impl Into<PathBuf>) -> Self {
         WorkerSpec {
             program: program.into(),
@@ -354,8 +366,10 @@ pub struct WorkerStats {
     pub answered: u64,
     /// Calls that failed.
     pub failures: u64,
-    /// Notes in [`Worker::warnings`]: workers found dead or talking out of turn between
-    /// requests, deaths not blamed on the input in flight, and stops that were not clean.
+    /// Notes in [`Worker::warnings`]: workers found dead, talking out of turn or with
+    /// stdout closed between requests; crashes and protocol errors not blamed on the
+    /// input in flight, or that a fresh worker then failed differently on; and stops
+    /// that were not clean.
     pub between_requests: u64,
 }
 
@@ -378,9 +392,9 @@ pub struct Worker {
     stats: WorkerStats,
     warnings: Vec<String>,
     leftovers: Vec<Leftover>,
-    /// The working directory at spawn, below which the state directory's components
-    /// are checked.
-    base: PathBuf,
+    /// For a state directory given relative, the working directory at spawn: the
+    /// components below it are checked not to be links.
+    state_base: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Worker {
@@ -400,24 +414,44 @@ impl Worker {
         // Relative paths are this process's, now, whatever it does with its working
         // directory later: the worker's working directory is pinned (to this one when
         // none is set), and a relative program is found from it.
-        let here = std::env::current_dir().unwrap_or_default();
-        if !here.as_os_str().is_empty() {
-            spec.cwd = Some(spec.cwd.map_or_else(|| here.clone(), |dir| here.join(dir)));
-        }
+        let needs_here = !spec.cwd.as_deref().is_some_and(Path::is_absolute)
+            || spec.state_dir.as_deref().is_some_and(Path::is_relative);
+        let here = match std::env::current_dir() {
+            Ok(here) => here,
+            Err(error) if needs_here => {
+                return Err(WorkerFailure {
+                    kind: FailureKind::Spawn(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "this process's working directory, which the worker's relative \
+                             paths and default working directory come from: {error}"
+                        ),
+                    )),
+                    request: 0,
+                    served: 0,
+                    stderr: Tail::default(),
+                });
+            },
+            Err(_) => PathBuf::new(),
+        };
+        let state_base =
+            spec.state_dir.as_deref().filter(|d| d.is_relative()).map(|_| here.clone());
+        spec.cwd = Some(spec.cwd.map_or_else(|| here.clone(), |dir| here.join(dir)));
         spec.state_dir = spec.state_dir.map(|dir| here.join(dir));
         if let Some(dir) = &spec.state_dir
-            && !leftover::prepare(dir, &here)
+            && let Err(why) = leftover::prepare(dir, state_base.as_deref())
         {
             eprintln!(
-                "ephyra: warning [worker_state_dir]: {} is not a directory of its own (a link, \
-                 or under one, or not a directory), so workers are not recorded there and \
-                 leftovers are not reported",
-                dir.display()
+                "ephyra: warning [worker_state_dir]: workers are not recorded and leftovers \
+                 are not reported: {why}"
             );
             spec.state_dir = None;
         }
-        let leftovers =
-            spec.state_dir.as_deref().map(|dir| leftover::scan(dir, &here)).unwrap_or_default();
+        let leftovers = spec
+            .state_dir
+            .as_deref()
+            .map(|dir| leftover::scan(dir, state_base.as_deref()))
+            .unwrap_or_default();
         for left in &leftovers {
             eprintln!(
                 "ephyra: warning [worker_leftover]: worker {} (recorded in {}) outlived the \
@@ -434,7 +468,7 @@ impl Worker {
             stats: WorkerStats::default(),
             warnings: Vec::new(),
             leftovers,
-            base: here,
+            state_base,
         };
         worker.live = Some(worker.start()?);
         Ok(worker)
@@ -484,8 +518,8 @@ impl Worker {
     ///
     /// If `input` is not JSON.
     pub fn call_line(&mut self, input: &str) -> Result<String, WorkerFailure> {
-        let input: Value = serde_json::from_str(input)
-            .unwrap_or_else(|e| panic!("worker input is not JSON: {e}"));
+        let input: Value =
+            serde_json::from_str(input).unwrap_or_else(|e| panic!("worker input is not JSON: {e}"));
         let (_, _, output) = self.exchange(&input)?;
         Ok(output.to_string())
     }
@@ -538,9 +572,9 @@ impl Worker {
             // this request in flight may have been doing so already, from what followed its
             // last reply (a death, a stray line, a closed stdout): it comes too late to tell.
             // The request goes once more to a fresh worker, and only a failure there is
-            // blamed on it.
-            Err(first) if first.served > 0 && first.may_predate_request() => {
-                let retried = self.attempt(input);
+            // blamed on it. A bad reply that carries this request's id is this request's.
+            Err((first, true)) if first.served > 0 => {
+                let retried = self.attempt(input).map_err(|(failure, _)| failure);
                 let at = format!(
                     "with request {} in flight, after answering {} request{}",
                     first.request,
@@ -558,16 +592,18 @@ impl Worker {
                     Err(again) if again.signature() != first.signature() => {
                         self.warn(format!(
                             "{} {at}; the same input then failed differently on a fresh worker \
-                             (request {}), which is what is reported. The first failure: {first}",
+                             (request {}), which is what is reported (the first worker wrote {} \
+                             bytes to stderr)",
                             first.what(),
-                            again.request
+                            again.request,
+                            first.stderr.total
                         ));
                     },
                     Err(_) => {},
                 }
                 retried
             },
-            result => result,
+            result => result.map_err(|(failure, _)| failure),
         };
         if result.is_err() {
             self.stats.failures += 1;
@@ -576,13 +612,15 @@ impl Worker {
     }
 
     /// One request to the current worker (started first if there is none): the request
-    /// id, how many requests the worker had answered before, and the reply's output.
-    fn attempt(&mut self, input: &Value) -> Result<(u64, u64, Value), WorkerFailure> {
+    /// id, how many requests the worker had answered before, and the reply's output. A
+    /// failure comes with whether it may have been caused by what the worker did before
+    /// the request was written.
+    fn attempt(&mut self, input: &Value) -> Result<(u64, u64, Value), (WorkerFailure, bool)> {
         let id = self.next_id;
         self.next_id += 1;
         let mut live = match self.live.take() {
             Some(live) => live,
-            None => self.start().map_err(|f| WorkerFailure { request: id, ..f })?,
+            None => self.start().map_err(|f| (WorkerFailure { request: id, ..f }, false))?,
         };
         let limit = if live.served == 0 {
             self.spec.timeout.saturating_add(self.spec.startup_timeout)
@@ -598,10 +636,18 @@ impl Worker {
         };
         let output = match live.transact(&line, limit, self.spec.max_message) {
             Ok(reply) => {
-                parse_reply(&reply, id)
-                    .map_err(|detail| failed(&mut live, FailureKind::Protocol { detail }))?
+                match parse_reply(&reply, id) {
+                    Ok(output) => output,
+                    Err((detail, ours)) => {
+                        return Err((failed(&mut live, FailureKind::Protocol { detail }), !ours));
+                    },
+                }
             },
-            Err(kind) => return Err(failed(&mut live, kind)),
+            Err(kind) => {
+                let early =
+                    matches!(kind, FailureKind::Crashed { .. } | FailureKind::Protocol { .. });
+                return Err((failed(&mut live, kind), early));
+            },
         };
         live.served += 1;
         self.stats.answered += 1;
@@ -742,8 +788,10 @@ impl Worker {
                 return Err(spawn_failure(error));
             }
         }
-        live.record =
-            spec.state_dir.as_deref().and_then(|dir| leftover::record(dir, &self.base, pid));
+        live.record = spec
+            .state_dir
+            .as_deref()
+            .and_then(|dir| leftover::record(dir, self.state_base.as_deref(), pid));
         Ok(live)
     }
 }
@@ -815,17 +863,19 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 /// The output of a reply to request `id`, or what is wrong with it.
-fn parse_reply(line: &[u8], id: u64) -> Result<Value, String> {
-    let bad = |why: &str| format!("{why}: {}", failure::excerpt(line));
+/// The output of the reply `line` to request `id`, or what is wrong with it and whether
+/// the line is that request's (it has its id), not something written before.
+fn parse_reply(line: &[u8], id: u64) -> Result<Value, (String, bool)> {
+    let bad = |why: &str, ours: bool| (format!("{why}: {}", failure::excerpt(line)), ours);
     let Ok(Value::Object(mut reply)) = serde_json::from_slice::<Value>(line) else {
-        return Err(bad("its reply is not a JSON object"));
+        return Err(bad("its reply is not a JSON object", false));
     };
     match reply.get("id").and_then(Value::as_u64) {
         Some(got) if got == id => {},
-        Some(got) => return Err(bad(&format!("its reply has id {got}, not {id}"))),
-        None => return Err(bad("its reply has no numeric id")),
+        Some(got) => return Err(bad(&format!("its reply has id {got}, not {id}"), false)),
+        None => return Err(bad("its reply has no numeric id", false)),
     }
-    reply.remove("output").ok_or_else(|| bad("its reply has no output"))
+    reply.remove("output").ok_or_else(|| bad("its reply has no output", true))
 }
 
 /// The last bytes of a stream.
@@ -900,7 +950,9 @@ impl Live {
     ) -> Result<Vec<u8>, FailureKind> {
         let mut deadline = later(limit);
         let mut written = 0;
-        let mut broken_stdin = None;
+        let mut broken_stdin = false;
+        // Once no reply can come, the wait left for the exit to show.
+        let mut cut = None;
         loop {
             if let Some(line) = self.next_line(max) {
                 return line;
@@ -911,29 +963,26 @@ impl Live {
                 self.drain_stderr();
                 return self.next_line(max).unwrap_or(Err(FailureKind::Crashed { exit }));
             }
+            if self.stdout.is_none() {
+                cut_short(&mut deadline, &mut cut);
+            }
             let now = Instant::now();
             if now >= deadline {
-                return Err(if self.stdout.is_none() {
-                    FailureKind::Protocol {
-                        detail: format!(
-                            "it closed its stdout without replying and was still running \
-                             after {}",
-                            failure::millis(limit)
-                        ),
-                    }
-                } else if let Some(waited) = broken_stdin {
-                    FailureKind::Protocol {
-                        detail: format!(
-                            "it closed its stdin before reading the whole request, and neither \
-                             replied nor exited within {} of that",
-                            failure::millis(waited)
-                        ),
-                    }
-                } else {
-                    FailureKind::TimedOut { after: limit }
+                let what = match (self.stdout.is_none(), broken_stdin) {
+                    (false, false) => return Err(FailureKind::TimedOut { after: limit }),
+                    (true, false) => "it closed its stdout without replying",
+                    (false, true) => "it closed its stdin before reading the whole request",
+                    (true, true) => {
+                        "it closed its stdout without replying, and its stdin before reading \
+                         the whole request"
+                    },
+                };
+                let waited = failure::millis(cut.unwrap_or(limit));
+                return Err(FailureKind::Protocol {
+                    detail: format!("{what}, and had not exited {waited} later"),
                 });
             }
-            let writing = written < request.len() && broken_stdin.is_none();
+            let writing = written < request.len() && !broken_stdin;
             // The pipes to watch, each with its place in `fds`.
             let mut fds = Vec::with_capacity(3);
             let mut slot = |fd: Option<std::os::fd::RawFd>, write: bool| {
@@ -959,9 +1008,8 @@ impl Live {
                     Err(_) => {
                         // The request cannot arrive whole now: wait only for the exit, if
                         // that is what closed the pipe.
-                        let waited = BROKEN_PIPE_WAIT.min(deadline.saturating_duration_since(Instant::now()));
-                        broken_stdin = Some(waited);
-                        deadline = later(waited);
+                        broken_stdin = true;
+                        cut_short(&mut deadline, &mut cut);
                     },
                 }
             }
@@ -1145,6 +1193,16 @@ impl Drop for Live {
     }
 }
 
+/// Once no reply can come, leave only [`EXIT_WAIT`] (or what is left, if less) for the
+/// exit to show, the first time.
+fn cut_short(deadline: &mut Instant, cut: &mut Option<Duration>) {
+    if cut.is_none() {
+        let wait = EXIT_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+        *cut = Some(wait);
+        *deadline = later(wait);
+    }
+}
+
 /// `now + d`, or a time far enough away when that does not fit.
 fn later(d: Duration) -> Instant {
     let now = Instant::now();
@@ -1214,10 +1272,15 @@ mod tests {
     #[test]
     fn replies_must_echo_the_id_and_carry_an_output() {
         assert_eq!(parse_reply(br#"{"id":3,"output":[1]}"#, 3), Ok(serde_json::json!([1])));
-        assert!(parse_reply(br#"{"id":4,"output":1}"#, 3).unwrap_err().contains("id 4, not 3"));
-        assert!(parse_reply(br#"{"id":3}"#, 3).unwrap_err().contains("no output"));
-        assert!(parse_reply(b"[3]", 3).unwrap_err().contains("not a JSON object"));
-        assert!(parse_reply(br#"{"id":"3","output":1}"#, 3).unwrap_err().contains("no numeric id"));
+        let wrong = |line: &[u8], want: &str, ours: bool| {
+            let (detail, got_ours) = parse_reply(line, 3).unwrap_err();
+            assert!(detail.contains(want), "{detail}");
+            assert_eq!(got_ours, ours, "{detail}");
+        };
+        wrong(br#"{"id":4,"output":1}"#, "id 4, not 3", false);
+        wrong(br#"{"id":3}"#, "no output", true);
+        wrong(b"[3]", "not a JSON object", false);
+        wrong(br#"{"id":"3","output":1}"#, "no numeric id", false);
     }
 
     #[test]

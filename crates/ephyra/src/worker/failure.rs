@@ -125,13 +125,6 @@ impl WorkerFailure {
         }
     }
 
-    /// Whether this failure could have been caused by what the worker did after its last
-    /// reply, before the request was written: a death, a stray line or a closed stdout
-    /// that arrived too late to be seen between requests.
-    pub(super) fn may_predate_request(&self) -> bool {
-        matches!(self.kind, FailureKind::Crashed { .. } | FailureKind::Protocol { .. })
-    }
-
     /// What the worker did, in a few words, for a warning.
     pub(super) fn what(&self) -> String {
         match &self.kind {
@@ -270,8 +263,8 @@ pub(super) fn millis(d: Duration) -> String {
 /// Escape untrusted bytes for a report: printable text stays, `\n` and `\t` stay, a
 /// backslash doubles, an ASCII control character or a byte that is not UTF-8 becomes
 /// `\xNN`, and a Unicode control character, format character (bidirectional marks,
-/// zero-width characters, tags) or line separator becomes `\u{N}`. Nothing a worker writes can then move the cursor, recolour a terminal or
-/// reorder the text around it.
+/// zero-width characters, tags) or line separator becomes `\u{N}`. Nothing a worker
+/// writes can then move the cursor, recolour a terminal or reorder the text around it.
 pub fn escape(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
@@ -345,11 +338,7 @@ pub(super) fn excerpt(bytes: &[u8]) -> String {
     if bytes.len() <= SHOWN {
         format!("\"{}\"", escape(bytes).replace('\n', "\\n"))
     } else {
-        format!(
-            "\"{}\"... ({} bytes)",
-            escape(&bytes[..SHOWN]).replace('\n', "\\n"),
-            bytes.len()
-        )
+        format!("\"{}\"... ({} bytes)", escape(&bytes[..SHOWN]).replace('\n', "\\n"), bytes.len())
     }
 }
 
