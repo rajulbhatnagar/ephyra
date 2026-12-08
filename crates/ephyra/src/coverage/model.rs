@@ -201,9 +201,15 @@ pub(crate) struct MappedFunction {
 
 impl MappedFunction {
     /// Evaluate a counter over the function's counter values.
+    #[cfg(test)]
     pub fn eval(&self, counter: Counter, values: &[u64]) -> u64 {
-        let mut steps = 0;
-        self.eval_at(counter, values, 0, &mut steps)
+        self.evaluator(values).eval(counter)
+    }
+
+    /// An evaluator of counters over `values` that evaluates each expression
+    /// once, for evaluating many counters over the same values.
+    pub fn evaluator<'a>(&'a self, values: &'a [u64]) -> Evaluator<'a> {
+        Evaluator { function: self, values, memo: vec![Slot::Unknown; 2 * self.expressions.len()] }
     }
 
     /// The count of every line the function's code covers, as
@@ -215,11 +221,12 @@ impl MappedFunction {
         // (count, region span in lines, region span in columns) per line;
         // a smaller span wins.
         let mut lines: BTreeMap<(usize, u32), (u64, u32, u32)> = BTreeMap::new();
+        let mut eval = self.evaluator(values);
         for region in &self.regions {
             let count = match region.kind {
-                Kind::Code => self.eval(region.counter, values),
+                Kind::Code => eval.eval(region.counter),
                 Kind::Branch => {
-                    self.eval(region.counter, values) + self.eval(region.false_counter, values)
+                    eval.eval(region.counter).saturating_add(eval.eval(region.false_counter))
                 },
                 _ => continue,
             };
@@ -238,36 +245,95 @@ impl MappedFunction {
         }
         lines.into_iter().map(|(key, (count, _, _))| (key, count)).collect()
     }
+}
 
-    /// `counter`'s value; past 4096 levels or [`MAX_EVAL_STEPS`] terms (an
-    /// expression a corrupt mapping makes cyclic, or doubles at every level),
-    /// what is left counts 0.
-    fn eval_at(&self, counter: Counter, values: &[u64], depth: usize, steps: &mut usize) -> u64 {
-        *steps += 1;
-        if depth > 4096 || *steps > MAX_EVAL_STEPS {
-            return 0;
+/// What [`Evaluator`] knows of one expression's value.
+#[derive(Clone, Copy, Debug)]
+enum Slot {
+    Unknown,
+    /// Being evaluated: an expression that reaches it again is cyclic.
+    Visiting,
+    Done(u64),
+}
+
+/// Evaluates a function's counters over one set of counter values; see
+/// [`MappedFunction::evaluator`]. Each expression is evaluated once, without
+/// recursion, so an expression DAG that doubles at every level costs its
+/// size; an operand that makes an expression cyclic (a corrupt mapping)
+/// counts 0, and so does an expression or a counter that does not exist.
+pub(crate) struct Evaluator<'a> {
+    function: &'a MappedFunction,
+    values: &'a [u64],
+    /// By expression `i`: `2 i` subtracts, `2 i + 1` adds.
+    memo: Vec<Slot>,
+}
+
+impl Evaluator<'_> {
+    /// `counter`'s value.
+    pub fn eval(&mut self, counter: Counter) -> u64 {
+        match self.slot(counter) {
+            Some(slot) => {
+                self.evaluate(slot);
+                self.operand(counter)
+            },
+            None => self.operand(counter),
         }
+    }
+
+    /// The memo slot of an expression counter, when the expression exists.
+    fn slot(&self, counter: Counter) -> Option<usize> {
+        let (i, add) = match counter {
+            Counter::Sub(i) => (i as usize, 0),
+            Counter::Add(i) => (i as usize, 1),
+            _ => return None,
+        };
+        (i < self.function.expressions.len()).then_some(2 * i + add)
+    }
+
+    /// `counter`'s value as known now: an expression not done yet counts 0.
+    fn operand(&self, counter: Counter) -> u64 {
         match counter {
             Counter::Zero => 0,
-            Counter::Ref(i) => values.get(i as usize).copied().unwrap_or(0),
-            Counter::Add(i) | Counter::Sub(i) => {
-                let Some(&(l, r)) = self.expressions.get(i as usize) else {
-                    return 0;
-                };
-                let l = self.eval_at(l, values, depth + 1, steps);
-                let r = self.eval_at(r, values, depth + 1, steps);
-                if matches!(counter, Counter::Add(_)) {
-                    l.saturating_add(r)
-                } else {
-                    l.saturating_sub(r)
+            Counter::Ref(i) => self.values.get(i as usize).copied().unwrap_or(0),
+            _ => {
+                match self.slot(counter).map(|s| self.memo[s]) {
+                    Some(Slot::Done(v)) => v,
+                    _ => 0,
                 }
             },
         }
     }
-}
 
-/// The most terms one evaluation of a counter expression visits.
-const MAX_EVAL_STEPS: usize = 1 << 16;
+    /// Evaluate the expression in `root` and every one it depends on, depth
+    /// first with a stack of its own.
+    fn evaluate(&mut self, root: usize) {
+        let mut stack = vec![(root, false)];
+        while let Some((slot, expanded)) = stack.pop() {
+            let (l, r) = self.function.expressions[slot / 2];
+            match (self.memo[slot], expanded) {
+                (Slot::Done(_), _) => {},
+                // Reached again from below itself: a cycle, broken here.
+                (Slot::Visiting, false) => {},
+                (Slot::Unknown, _) => {
+                    self.memo[slot] = Slot::Visiting;
+                    stack.push((slot, true));
+                    for operand in [l, r] {
+                        if let Some(s) = self.slot(operand)
+                            && !matches!(self.memo[s], Slot::Done(_))
+                        {
+                            stack.push((s, false));
+                        }
+                    }
+                },
+                (Slot::Visiting, true) => {
+                    let (l, r) = (self.operand(l), self.operand(r));
+                    let v = if slot % 2 == 1 { l.saturating_add(r) } else { l.saturating_sub(r) };
+                    self.memo[slot] = Slot::Done(v);
+                },
+            }
+        }
+    }
+}
 
 /// Which source regions the model's functions stand for: the file names
 /// and, per function, its regions when they are known.
@@ -486,6 +552,24 @@ mod tests {
     /// The consumers read nothing but the model and the deltas they are
     /// given, so a model built by hand drives them without the in-process
     /// reader.
+    /// An expression that refers to itself (a corrupt mapping) reads its cyclic
+    /// operand as 0; one that does not exist reads 0.
+    #[test]
+    fn cyclic_and_missing_expressions_count_zero() {
+        let f = MappedFunction {
+            expressions: vec![
+                (Counter::Add(0), Counter::Ref(0)),
+                (Counter::Sub(1), Counter::Ref(1)),
+            ],
+            regions: Vec::new(),
+        };
+        assert_eq!(f.eval(Counter::Add(0), &[3, 4]), 3);
+        assert_eq!(f.eval(Counter::Sub(1), &[3, 4]), 0);
+        assert_eq!(f.eval(Counter::Add(7), &[3, 4]), 0);
+        let mut eval = f.evaluator(&[3, 4]);
+        assert_eq!((eval.eval(Counter::Add(0)), eval.eval(Counter::Ref(1))), (3, 4));
+    }
+
     #[test]
     fn the_consumers_read_only_the_model() {
         let model = model(true);

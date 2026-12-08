@@ -24,7 +24,8 @@ pub(crate) const MAX_NAMES: usize = 1 << 30;
 /// compressed size of zero means the bytes are plain and otherwise they are
 /// zlib-compressed. Names within a chunk are separated by `\x01`. A chunk
 /// inflates to at most the size it declares, and all of them to at most
-/// [`MAX_NAMES`] bytes; one that would inflate further gives no names.
+/// [`MAX_NAMES`] bytes, counting what chunks that failed to inflate were let
+/// inflate; one that would inflate further gives no names.
 pub(crate) fn parse(blob: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
     let mut pos = 0;
@@ -40,9 +41,13 @@ pub(crate) fn parse(blob: &[u8]) -> Vec<String> {
             let packed = usize::try_from(compressed).unwrap_or(usize::MAX);
             let end = next.saturating_add(packed).min(blob.len());
             let limit = declared.min(budget);
+            // A chunk that fails to inflate is charged what it was let inflate.
             let inflated =
                 miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&blob[next..end], limit)
-                    .unwrap_or_default();
+                    .unwrap_or_else(|_| {
+                        budget = budget.saturating_sub(limit);
+                        Vec::new()
+                    });
             (inflated, end)
         };
         budget = budget.saturating_sub(chunk.len());
@@ -954,6 +959,18 @@ mod tests {
         put_uleb(&mut blob, 0);
         blob.extend_from_slice(b"main");
         assert!(parse(&blob).len() <= 1);
+        // Chunks that fail to inflate are charged their limit: past the budget,
+        // no chunk is inflated at all.
+        let mut blob = Vec::new();
+        for _ in 0..3 {
+            put_uleb(&mut blob, (MAX_NAMES / 2) as u64);
+            put_uleb(&mut blob, compressed.len() as u64);
+            blob.extend_from_slice(&compressed[..compressed.len() - 4]);
+        }
+        put_uleb(&mut blob, 4);
+        put_uleb(&mut blob, 0);
+        blob.extend_from_slice(b"main");
+        assert!(parse(&blob).is_empty(), "the budget was spent by the failed chunks");
     }
 
     fn put_uleb(out: &mut Vec<u8>, mut v: u64) {

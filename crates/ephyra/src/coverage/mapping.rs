@@ -78,6 +78,12 @@ pub(crate) struct Sections {
 /// `path`, and nothing else of it: only those sections are read from the
 /// file, each up to [`MAX_SECTION`] bytes.
 pub(crate) fn read_binary(path: &std::path::Path) -> Result<Sections, String> {
+    // Not a FIFO, say, whose open would block.
+    let regular =
+        std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.is_file();
+    if !regular {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let cache = object::ReadCache::new(file);
     let binary = object::File::parse(&cache).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -101,8 +107,13 @@ pub(crate) fn read_binary(path: &std::path::Path) -> Result<Sections, String> {
     Ok(sections)
 }
 
-/// The largest filenames table inflated, in bytes.
+/// The most bytes of file names a mapping holds, over all its filenames
+/// tables, inflated and joined to their compilation directories.
 const MAX_FILENAMES: usize = 256 << 20;
+
+/// The most items a count read from the sections reserves room for ahead:
+/// more grow as they are read.
+const MAX_RESERVE: usize = 4096;
 
 /// The most lines one region may span: a region over more is corrupt (the
 /// grid and the line counts visit each of its lines).
@@ -110,12 +121,14 @@ pub(crate) const MAX_REGION_LINES: u64 = 1 << 20;
 
 /// Parse the two sections. They need not be trusted (the binary of a worker,
 /// say): sizes and counts are checked against the bytes they describe, the
-/// filenames tables inflate to at most their declared size, and a region
-/// spans at most [`MAX_REGION_LINES`] lines; anything else is an error.
+/// filenames tables inflate to at most their declared size, the file names
+/// take at most [`MAX_FILENAMES`] bytes in all, and a region spans at most
+/// [`MAX_REGION_LINES`] lines; anything else is an error.
 pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
     let mut mapping = Mapping::default();
     // filenames_ref -> indices into mapping.files
     let mut tables: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut budget = MAX_FILENAMES;
     let mut pos = 0;
     while pos + 16 <= covmap.len() {
         let filenames_size = u32_at(covmap, pos + 4)? as usize;
@@ -126,7 +139,7 @@ pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
         let blob =
             covmap.get(pos + 16..pos + 16 + filenames_size).ok_or("truncated filenames table")?;
         let filenames_ref = super::names::name_ref(blob);
-        let names = decode_filenames(blob, version)?;
+        let names = decode_filenames(blob, version, &mut budget)?;
         let base = mapping.files.len();
         mapping.files.extend(names);
         tables.insert(filenames_ref, (base..mapping.files.len()).collect());
@@ -150,21 +163,25 @@ pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
     Ok(mapping)
 }
 
-fn decode_filenames(blob: &[u8], version: u32) -> Result<Vec<String>, String> {
+/// The file names of a filenames table, charged to `budget`, the bytes of
+/// file names the mapping may still hold.
+fn decode_filenames(blob: &[u8], version: u32, budget: &mut usize) -> Result<Vec<String>, String> {
+    let over = |what: &str| format!("the file names take more than {MAX_FILENAMES} bytes ({what})");
     let (count, pos) = uleb(blob, 0)?;
     let (uncompressed_len, pos) = uleb(blob, pos)?;
     let (compressed_len, pos) = uleb(blob, pos)?;
     let raw: Vec<u8> = if compressed_len > 0 {
         let declared = usize::try_from(uncompressed_len)
             .ok()
-            .filter(|&n| n <= MAX_FILENAMES)
-            .ok_or_else(|| format!("filenames table of {uncompressed_len} bytes"))?;
+            .filter(|&n| n <= *budget)
+            .ok_or_else(|| over(&format!("a table of {uncompressed_len}")))?;
         let packed = span(blob, pos, compressed_len).ok_or("truncated filenames")?;
         miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, declared)
             .map_err(|e| format!("filenames inflate: {e:?}"))?
     } else {
         blob.get(pos..).ok_or("truncated filenames")?.to_vec()
     };
+    *budget = budget.checked_sub(raw.len()).ok_or_else(|| over("inflated"))?;
     // Each name takes at least a byte, its length.
     let mut names = Vec::with_capacity(bounded(count, raw.len()));
     let mut at = 0;
@@ -183,7 +200,9 @@ fn decode_filenames(blob: &[u8], version: u32) -> Result<Vec<String>, String> {
                 || name.starts_with('\\')
                 || name.as_bytes().get(1) == Some(&b':');
             if !absolute && !dir.is_empty() {
-                *name = format!("{}/{}", dir.trim_end_matches(['/', '\\']), name);
+                let dir = dir.trim_end_matches(['/', '\\']);
+                *budget = budget.checked_sub(dir.len() + 1).ok_or_else(|| over("joined"))?;
+                *name = format!("{dir}/{name}");
             }
         }
     }
@@ -265,9 +284,8 @@ fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, Strin
             if num_lines > MAX_REGION_LINES {
                 return Err(format!("a region spans {num_lines} lines"));
             }
-            let (Ok(start_line), Ok(end_line)) =
-                (u32::try_from(line), u32::try_from(line + num_lines))
-            else {
+            let end_line = line.checked_add(num_lines).map(u32::try_from);
+            let (Ok(start_line), Some(Ok(end_line))) = (u32::try_from(line), end_line) else {
                 return Err("region line out of range".to_string());
             };
             let mut end_col = end_col as u32;
@@ -313,9 +331,9 @@ pub(crate) fn uleb(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), String>
 }
 
 /// `count` items, each taking at least one of `room` bytes: a capacity that
-/// a corrupt count cannot inflate.
+/// a corrupt count cannot inflate, and at most [`MAX_RESERVE`].
 fn bounded(count: u64, room: usize) -> usize {
-    usize::try_from(count).map_or(room, |n| n.min(room))
+    usize::try_from(count).map_or(room, |n| n.min(room)).min(MAX_RESERVE)
 }
 
 /// The `len` bytes of `bytes` at `pos`, when they are there.
@@ -512,6 +530,19 @@ mod tests {
             blob.extend(&compressed);
             assert!(parse(&covmap_of(&blob), &[]).is_err());
         }
+        // A compilation directory of 1 MiB joined to 300 names: 300 MiB of names.
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, 301);
+        put_uleb(&mut blob, 0);
+        put_uleb(&mut blob, 0);
+        put_uleb(&mut blob, 1 << 20);
+        blob.resize(blob.len() + (1 << 20), b'd');
+        for _ in 0..300 {
+            put_uleb(&mut blob, 1);
+            blob.push(b'x');
+        }
+        let why = parse(&covmap_of(&blob), &[]).unwrap_err();
+        assert!(why.contains("joined"), "{why}");
         // A name whose length overflows.
         let mut blob = Vec::new();
         put_uleb(&mut blob, 1);
@@ -564,10 +595,11 @@ mod tests {
         let mapping = parse(&covmap, &covfun_of(&data)).unwrap();
         let f = &mapping.functions[0];
         let started = std::time::Instant::now();
-        let _ = f.line_counts(&[1]);
+        // Each level doubles 1: 2^64, saturated, not a count cut short.
+        assert_eq!(f.line_counts(&[1]).into_values().max(), Some(u64::MAX));
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         // A region over four billion lines, and line numbers that overflow.
-        for (line_delta, num_lines) in [(1, u64::from(u32::MAX)), (u64::MAX, 0)] {
+        for (line_delta, num_lines) in [(1, u64::from(u32::MAX)), (u64::MAX, 0), (u64::MAX, 1)] {
             let mut data = Vec::new();
             put_uleb(&mut data, 1);
             put_uleb(&mut data, 1);
