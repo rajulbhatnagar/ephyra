@@ -15,7 +15,7 @@ through `ephyra_worker.serve`, which reports the litellm lines each case ran: ea
 mode, each line once (novelty only) otherwise (`LITELLM_SHIM_COVERAGE`, given to the worker as
 `EPHYRA_SHIM_COVERAGE`). Each report has `coverage source: python (lines)`, `missing coverage:` and `worker:`
 lines, and in coverage mode fault localization ranks litellm's functions and each round writes a coverage grid
-to `<out>/grid/` (litellm's files only). In plain mode (novelty only) each round starts a fresh worker, so the
+to `<out>/grid/` (litellm's files only; one page per provider, about 50 MB each, rewritten each round). In plain mode (novelty only) each round starts a fresh worker, so the
 mask counts in `stats.json` are the last round's.
 The worker runs a local mock HTTP server on 127.0.0.1 with TCP_NODELAY. The driver repeatedly runs
 `ephyra::check` (200 tests, 30 s or less per call) and alternates between providers, and prints each report
