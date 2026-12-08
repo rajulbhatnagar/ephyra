@@ -102,11 +102,12 @@ impl Functions {
     }
 
     /// Functions whose demangled name starts with `prefix` (a crate name,
-    /// or `crate::module`).
+    /// or `crate::module`; a C++ namespace), the file prefix of a local
+    /// C++ function aside.
     pub fn in_crate<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a Function> + 'a {
         self.functions.iter().filter(move |f| {
-            f.name.starts_with(prefix) && f.name[prefix.len()..].starts_with("::")
-                || f.name.trim_start_matches('<').starts_with(prefix)
+            f.path.starts_with(prefix) && f.path[prefix.len()..].starts_with("::")
+                || f.path.trim_start_matches('<').starts_with(prefix)
         })
     }
 
@@ -262,14 +263,27 @@ mod runtime {
                 continue;
             }
             let start = (counter_addr - counters_base) / 8;
-            let name = by_ref.get(&name_ref).map_or_else(
-                || format!("<unknown {name_ref:#x}>"),
-                |n| super::super::names::pretty(n),
-            );
             functions.push((
-                Function { name, counters: start..start + num_counters },
+                Function {
+                    name: String::new(),
+                    symbol: by_ref
+                        .get(&name_ref)
+                        .map_or_else(|| format!("<unknown {name_ref:#x}>"), |n| n.to_string()),
+                    base: String::new(),
+                    path: String::new(),
+                    key: Some((name_ref, func_hash)),
+                    counters: start..start + num_counters,
+                },
                 (name_ref, func_hash),
             ));
+        }
+        let records: Vec<(u64, u64, &str)> = functions
+            .iter()
+            .map(|(f, (name_ref, func_hash))| (*name_ref, *func_hash, f.symbol.as_str()))
+            .collect();
+        let readable = super::super::names::readable_all(&records);
+        for ((f, _), r) in functions.iter_mut().zip(readable) {
+            (f.name, f.base, f.path) = (r.name, r.base, r.path);
         }
         functions.sort_by_key(|(f, _)| f.counters.start);
         functions
@@ -334,6 +348,14 @@ mod tests {
                 "{:?}",
                 &functions.all()[..5.min(functions.all().len())]
             );
+            // Each name is read from the symbol the profile records.
+            for f in functions.all() {
+                assert!(!f.symbol.is_empty(), "{f:?}");
+                if f.name.contains("ephyra::") {
+                    assert!(f.symbol.contains("_R") || f.symbol.contains("_Z"), "{f:?}");
+                    assert!(!f.symbol.contains("ephyra::"), "{f:?}");
+                }
+            }
             // Running code increments its counters.
             let before = snapshot().unwrap();
             let _ = std::hint::black_box(names::md5(b"delta"));

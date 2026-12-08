@@ -32,7 +32,7 @@ fn main() {
     let mut rows: Vec<(f64, usize, usize, String)> = Functions::get()
         .all()
         .iter()
-        .filter(|f| is_ada(&f.name))
+        .filter(|f| is_ada(&f.symbol))
         .map(|f| {
             let total = f.counters.len();
             let got = f.counters.clone().filter(|c| hit.contains(c)).count();
@@ -40,7 +40,7 @@ fn main() {
                 got as f64 / total.max(1) as f64,
                 got,
                 total,
-                f.name.rsplit(':').next().unwrap().to_owned(),
+                f.name.clone(),
             )
         })
         .collect();

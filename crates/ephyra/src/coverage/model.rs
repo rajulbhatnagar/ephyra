@@ -74,11 +74,50 @@ impl Delta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Function {
-    /// Demangled name, e.g. `my_crate::module::function`.
+    /// Demangled name, e.g. `my_crate::module::function`, or for C++
+    /// `ns::Type::method(int) const`, after a `<file>: ` prefix for a
+    /// function with internal linkage. A C++ function's name is its own:
+    /// where two would read the same, a constructor or destructor gets its
+    /// variant (`… [C1]`, `… [D0]`) and any other a number (`…#2`). Rust
+    /// names read as `rustc_demangle` prints them, so copies of one Rust
+    /// function can share a name. C and other unmangled names are as the
+    /// profile records them.
     pub name: String,
+    /// The profile name `name` was read from, as the binary records it:
+    /// the symbol (mangled for Rust and C++), after a `<file>:` prefix for
+    /// a function with internal linkage; `<unknown 0x…>` when the binary
+    /// has no name for it. Itanium spells namespace `ns` as `_ZN2ns`
+    /// (`_ZNK2ns` for const members), so matching that prefix here selects
+    /// by what the mangling says rather than by how `name` reads.
+    pub symbol: String,
+    /// `name` without the suffix that tells it apart.
+    pub(crate) base: String,
+    /// The qualified name filters match: no file prefix, parameters or
+    /// suffix (`ns::Type::method`).
+    pub(crate) path: String,
+    /// The identity that copies of one function share (for the in-process
+    /// reader, its profile name hash and structural hash: one copy per
+    /// codegen unit); `None` for a function that is its own.
+    pub(crate) key: Option<(u64, u64)>,
     /// Indices of this function's counters in the model's counter space
     /// (for the in-process reader, into a `Snapshot`).
     pub counters: Range<usize>,
+}
+
+impl Function {
+    /// A function named `name`, read as is (the name is its symbol and its
+    /// path), with no copies.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn named(name: &str, counters: Range<usize>) -> Function {
+        Function {
+            name: name.into(),
+            symbol: name.into(),
+            base: name.into(),
+            path: name.into(),
+            key: None,
+            counters,
+        }
+    }
 }
 
 /// A counter reference as stored in a region or an expression.
@@ -310,8 +349,8 @@ mod tests {
             regions: vec![code(10, 12, Counter::Ref(0)), code(11, 11, Counter::Ref(1))],
         };
         let functions = vec![
-            Function { name: "my_crate::parse".into(), counters: 0..2 },
-            Function { name: "my_crate::helper".into(), counters: 2..3 },
+            Function::named("my_crate::parse", 0..2),
+            Function::named("my_crate::helper", 2..3),
         ];
         let map = mapped.then(|| {
             SourceMap::new(vec!["/work/src/lib.rs".into()], vec![parse], vec![Some(0), None])

@@ -9,7 +9,8 @@ ada and the shim with the `CXXFLAGS` set in `.cargo/config.toml`
 instrumented, so the counters are ada's alone.
 
 - [src/lib.rs](src/lib.rs): `is_ada` keeps ada's own functions
-  (Itanium-mangled in the `ada` namespace, `_ZN3ada`/`_ZNK3ada`, so the
+  (Itanium-mangled in the `ada` namespace, `_ZN3ada`/`_ZNK3ada` on
+  `Function::symbol`, so the
   shim and standard-library instantiations are left out), `ada_counters()`,
   and `covered(within, f)`, the counters that running `f` executes.
 - `tests/smoke.rs`: the counters are readable and parsing reaches them
@@ -21,8 +22,8 @@ instrumented, so the counters are ada's alone.
   representations, search params, URLPattern, pattern lists, URLPatternInit
   inputs): distinct ada counters reached from a fixed seed set, the same on
   a disjoint fresh seed range, and a breakdown by area. `EA_GAPS=N` lists
-  the N functions missing the most counters (mangled; pipe through
-  `c++filt`). The rounds run with it are described in
+  the N functions missing the most counters, by their demangled names. The
+  rounds run with it are described in
   [../generator/README.md](../generator/README.md#synthesis-rounds).
 - `cargo run --release --example unreached -- [CASES]`: every ada function
   with the share of its counters the grammar executes, least covered first.

@@ -106,6 +106,11 @@ pub struct Options {
     pub cargo_args: Vec<String>,
     /// Append `-C instrument-coverage` to `RUSTFLAGS` for runs. Default true.
     pub instrument: bool,
+    /// Flags appended to `RUSTFLAGS` for runs, after `-C instrument-coverage`,
+    /// e.g. the link arguments of C or C++ linked into the test binary.
+    /// `RUSTFLAGS` replaces `.cargo/config.toml` rustflags, so a run that
+    /// sets it needs every flag the config would have given.
+    pub rustflags: Vec<String>,
     /// `CARGO_TARGET_DIR` for runs. Default: the environment's, else
     /// `target/cov`, so instrumented builds do not evict the normal ones.
     pub target_dir: Option<PathBuf>,
@@ -122,6 +127,7 @@ impl Default for Options {
             port: 7878,
             cargo_args: Vec::new(),
             instrument: true,
+            rustflags: Vec::new(),
             target_dir: None,
             cargo: PathBuf::from("cargo"),
             environment: Vec::new(),
@@ -644,8 +650,10 @@ pub(crate) fn run_env(options: &Options) -> Vec<(String, String)> {
         ("RUST_TEST_THREADS".to_string(), "1".to_string()),
         ("CARGO_TERM_COLOR".to_string(), "never".to_string()),
     ];
+    if let Some(flags) = rustflags(options.instrument, &options.rustflags) {
+        env.push(("RUSTFLAGS".to_string(), flags));
+    }
     if options.instrument {
-        env.push(("RUSTFLAGS".to_string(), rustflags(true)));
         env.push(("EPHYRA_PROFRAW_DIR".to_string(), dir.join("profraw").display().to_string()));
     }
     env.push((
@@ -656,17 +664,28 @@ pub(crate) fn run_env(options: &Options) -> Vec<(String, String)> {
     env
 }
 
-/// The inherited `RUSTFLAGS`, with `-C instrument-coverage` appended when
-/// `instrument` is set and it is not already there.
-pub(crate) fn rustflags(instrument: bool) -> String {
-    let mut flags = std::env::var("RUSTFLAGS").unwrap_or_default();
-    if instrument && !flags.contains("instrument-coverage") {
+/// The `RUSTFLAGS` runs get: the inherited value, with `-C
+/// instrument-coverage` appended when `instrument` is set and it is not
+/// already there, then `extra`. `None`, leaving `RUSTFLAGS` as inherited
+/// (unset, `.cargo/config.toml` rustflags apply), when there is nothing to
+/// add.
+pub(crate) fn rustflags(instrument: bool, extra: &[String]) -> Option<String> {
+    with_rustflags(std::env::var("RUSTFLAGS").unwrap_or_default(), instrument, extra)
+}
+
+fn with_rustflags(mut flags: String, instrument: bool, extra: &[String]) -> Option<String> {
+    if !instrument && extra.is_empty() {
+        return None;
+    }
+    let instrument = instrument && !flags.contains("instrument-coverage");
+    let added = instrument.then_some("-C instrument-coverage").into_iter();
+    for flag in added.chain(extra.iter().map(String::as_str)) {
         if !flags.is_empty() {
             flags.push(' ');
         }
-        flags.push_str("-C instrument-coverage");
+        flags.push_str(flag);
     }
-    flags
+    Some(flags)
 }
 
 /// Run `cargo test` in the foreground with reports, observations, coverage
@@ -1270,6 +1289,30 @@ mod tests {
         assert!(run_args(Some(&RunSpec { package: None, ..spec }), &[]).is_err());
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("plain"), "plain");
+    }
+
+    #[test]
+    fn rustflags_append_to_the_inherited_flags() {
+        let extra = |flags: &[&str]| flags.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        let link = extra(&["-C", "link-arg=-fprofile-instr-generate"]);
+        assert_eq!(with_rustflags(String::new(), false, &[]), None);
+        assert_eq!(with_rustflags("-D warnings".into(), false, &[]), None);
+        assert_eq!(
+            with_rustflags(String::new(), true, &[]).as_deref(),
+            Some("-C instrument-coverage")
+        );
+        assert_eq!(
+            with_rustflags("-D warnings".into(), true, &link).as_deref(),
+            Some("-D warnings -C instrument-coverage -C link-arg=-fprofile-instr-generate")
+        );
+        assert_eq!(
+            with_rustflags("-Cinstrument-coverage".into(), true, &link).as_deref(),
+            Some("-Cinstrument-coverage -C link-arg=-fprofile-instr-generate")
+        );
+        assert_eq!(
+            with_rustflags(String::new(), false, &link).as_deref(),
+            Some("-C link-arg=-fprofile-instr-generate")
+        );
     }
 
     #[test]

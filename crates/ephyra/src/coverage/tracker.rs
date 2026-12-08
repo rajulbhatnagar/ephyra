@@ -6,7 +6,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::BTreeMap,
     fmt,
     ops::Range,
 };
@@ -18,6 +18,7 @@ use crate::report::{
 
 use super::model::{
     Delta,
+    Function,
     Model,
 };
 
@@ -43,7 +44,7 @@ pub(crate) struct Tracker {
     window: Range<usize>,
     /// Indices into [`Model::functions`] of the selected functions.
     selected: Vec<usize>,
-    /// Highest hit-count bucket seen per counter in the window.
+    /// Highest hit-count bucket seen per canonical counter in the window.
     virgin: Vec<u8>,
     /// How many inputs touched each counter in the window.
     touched_by: Vec<u32>,
@@ -59,7 +60,13 @@ pub(crate) struct Tracker {
     matched: usize,
     /// Whether each window slot belongs to a selected function.
     selected_mask: Vec<bool>,
-    /// Selected counters hit so far.
+    /// Per window slot, the slot that stands for it: copies of one
+    /// identity's counter share the first copy's, so they count once, as
+    /// in [`Tracker::summary`].
+    canonical: Vec<usize>,
+    /// Whether each canonical slot has been hit.
+    canonical_hit: Vec<bool>,
+    /// Selected counters hit so far, copies counted once.
     hit_so_far: usize,
     /// (inputs observed, counters hit) whenever coverage grew.
     growth: Series,
@@ -88,7 +95,7 @@ impl Tracker {
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| {
-                    if filter.is_empty() { !is_own(&f.name) } else { matches(&f.name, &filter) }
+                    if filter.is_empty() { !is_own(&f.path) } else { matches(&f.path, &filter) }
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -108,6 +115,13 @@ impl Tracker {
                 selected_mask[c - lo] = true;
             }
         }
+        let canonical = canonical_slots(
+            selected.iter().map(|&i| {
+                let f = &functions[i];
+                (Identity::of(f, i), f.counters.start - lo..f.counters.end - lo)
+            }),
+            width,
+        );
         Some(Tracker {
             window: lo..hi,
             selected,
@@ -119,6 +133,8 @@ impl Tracker {
             filter,
             matched,
             selected_mask,
+            canonical,
+            canonical_hit: vec![false; width],
             hit_so_far: 0,
             growth: Series::default(),
         })
@@ -164,14 +180,18 @@ impl Tracker {
             if !self.selected_mask[slot] {
                 continue;
             }
-            if self.touched_by[slot] == 0 {
+            let canonical = self.canonical[slot];
+            if !self.canonical_hit[canonical] {
+                self.canonical_hit[canonical] = true;
                 self.hit_so_far += 1;
                 grew = true;
             }
             self.touched_by[slot] += 1;
+            // Copies of a counter share one hit-count class too, so an
+            // input that reaches only another copy is not novel.
             let class = bucket(count);
-            if class > self.virgin[slot] {
-                self.virgin[slot] = class;
+            if class > self.virgin[canonical] {
+                self.virgin[canonical] = class;
                 novelty += 1;
             }
         }
@@ -187,43 +207,100 @@ impl Tracker {
     }
 
     /// Summary for the report; `model` is the one the tracker was made from.
+    /// Functions are counted by identity (for the in-process reader,
+    /// `name_ref` and `func_hash`), never by how their names read. A
+    /// function compiled into several codegen units has a copy of its
+    /// counters in each, laid out alike; a counter counts once, as hit when
+    /// any copy's was, in the function's figures and the totals alike.
+    /// Functions that read alike (copies of a Rust function under different
+    /// identities) are listed once among the unreached.
     pub fn summary(&self, model: &Model) -> Summary {
         let all = model.functions();
-        let mut reached = BTreeSet::new();
-        let mut unreached = BTreeSet::new();
-        let mut partial = Vec::new();
-        let (mut counters_hit, mut counters_total) = (0, 0);
+        // Per identity: its name, and per counter whether a copy's was hit.
+        let mut functions: BTreeMap<Identity, (&str, Vec<bool>)> = BTreeMap::new();
         for &i in &self.selected {
             let f = &all[i];
-            let hit =
-                f.counters.clone().filter(|c| self.touched_by[c - self.window.start] > 0).count();
+            let hits: Vec<bool> =
+                f.counters.clone().map(|c| self.touched_by[c - self.window.start] > 0).collect();
+            let (_, merged) = functions.entry(Identity::of(f, i)).or_insert((&f.name, Vec::new()));
+            if merged.len() < hits.len() {
+                merged.resize(hits.len(), false);
+            }
+            for (m, h) in merged.iter_mut().zip(hits) {
+                *m |= h;
+            }
+        }
+        let mut unreached = Vec::new();
+        let mut partial = Vec::new();
+        let (mut reached, mut counters_hit, mut counters_total) = (0, 0, 0);
+        for (name, merged) in functions.values() {
+            let (name, hit, total) = (*name, merged.iter().filter(|h| **h).count(), merged.len());
             counters_hit += hit;
-            counters_total += f.counters.len();
+            counters_total += total;
             if hit == 0 {
-                unreached.insert(f.name.clone());
+                unreached.push(name.to_string());
             } else {
-                reached.insert(f.name.clone());
-                if hit < f.counters.len() {
-                    partial.push((f.name.clone(), hit, f.counters.len()));
+                reached += 1;
+                if hit < total {
+                    partial.push((name.to_string(), hit, total));
                 }
             }
         }
+        unreached.sort();
+        unreached.dedup();
         partial.sort_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)).then_with(|| a.0.cmp(&b.0)));
         Summary {
             filter: self.filter.clone(),
-            functions_reached: reached.len(),
-            functions_total: self.selected.len(),
+            functions_reached: reached,
+            functions_total: functions.len(),
             counters_hit,
             counters_total,
             inputs: self.inputs,
             novel_inputs: self.novel_inputs,
             last_novelty_at: self.last_novelty_at,
-            unreached: unreached.into_iter().collect(),
+            unreached,
             partial,
             growth: self.growth.clone(),
             targets: Vec::new(),
         }
     }
+}
+
+/// What a function is counted as: the key its copies share, or its own
+/// index in the model when it has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Identity {
+    Shared(u64, u64),
+    Own(usize),
+}
+
+impl Identity {
+    /// The identity of `function`, the model's function `index`.
+    fn of(function: &Function, index: usize) -> Identity {
+        function.key.map_or(Identity::Own(index), |(a, b)| Identity::Shared(a, b))
+    }
+}
+
+/// Per slot of a window `width` wide, the slot that stands for it, given
+/// each selected function's identity and slots: the `k`th counter of every
+/// copy of one identity maps to the `k`th slot of the first copy that has
+/// one, as [`Tracker::summary`] merges them.
+fn canonical_slots(
+    functions: impl Iterator<Item = (Identity, Range<usize>)>,
+    width: usize,
+) -> Vec<usize> {
+    let mut canonical: Vec<usize> = (0..width).collect();
+    let mut first: BTreeMap<Identity, Vec<usize>> = BTreeMap::new();
+    for (identity, slots) in functions {
+        let seen = first.entry(identity).or_default();
+        for (k, slot) in slots.enumerate() {
+            if k == seen.len() {
+                seen.push(slot);
+            }
+            canonical[slot] = seen[k];
+        }
+    }
+    canonical
 }
 
 /// Coverage of one run, as reported.
@@ -246,14 +323,16 @@ pub struct Summary {
     pub novel_inputs: u64,
     /// The observed-input index at which coverage last grew.
     pub last_novelty_at: u64,
-    /// Selected functions no input reached.
+    /// The names of the selected functions no input reached, each once:
+    /// Rust functions that read alike are one entry, so there can be fewer
+    /// entries than unreached functions.
     pub unreached: Vec<String>,
     /// Reached functions with counters no input hit, as (name, hit, total),
     /// most missed first: the branches the generator does not exercise.
     pub partial: Vec<(String, usize, usize)>,
-    /// Counters hit (y) after each number of inputs (x), recorded whenever
-    /// coverage grew: a curve that flattens early means the generator has
-    /// stopped reaching new code.
+    /// Counters hit (y, counted as in `counters_hit`) after each number of
+    /// inputs (x), recorded whenever coverage grew: a curve that flattens
+    /// early means the generator has stopped reaching new code.
     pub growth: Series,
     /// The coverage targets and what happened to them.
     pub targets: Vec<super::targets::TargetOutcome>,
@@ -484,6 +563,34 @@ mod tests {
         assert!(Tracker::new(&model, "ephyra_no_such_crate", &[]).is_none());
     }
 
+    #[test]
+    fn copies_share_slots() {
+        let (x, y) = (Identity::Shared(1, 1), Identity::Shared(2, 1));
+        let functions = [(x, 0..3), (y, 3..5), (x, 10..12), (x, 12..16), (Identity::Own(9), 5..7)];
+        let canonical = canonical_slots(functions.into_iter(), 16);
+        assert_eq!(canonical, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 0, 1, 2, 15]);
+        let hit: std::collections::BTreeSet<usize> =
+            [1, 11, 4, 13].iter().map(|&s| canonical[s]).collect();
+        assert_eq!(hit.len(), 2);
+    }
+
+    /// Copies of one function in a hand-built model count once.
+    #[test]
+    fn copies_count_once_in_the_summary() {
+        let copy = |counters| Function { key: Some((7, 1)), ..Function::named("c::f", counters) };
+        let model = Model::new(vec![copy(0..2), Function::named("c::g", 2..3), copy(3..5)], None);
+        let mut tracker = Tracker::new(&model, "c", &[]).expect("all three");
+        let first = tracker.observe(Delta::from_sorted(vec![(0, 1)]));
+        assert_eq!(first.novelty, 1);
+        let other_copy = tracker.observe(Delta::from_sorted(vec![(3, 1), (4, 1)]));
+        assert_eq!(other_copy.novelty, 1, "only the second counter is new");
+        let summary = tracker.summary(&model);
+        assert_eq!((summary.functions_reached, summary.functions_total), (1, 2));
+        assert_eq!((summary.counters_hit, summary.counters_total), (2, 3));
+        assert_eq!(summary.growth.points.last(), Some(&(2, 2)));
+        assert_eq!(summary.unreached, ["c::g"]);
+    }
+
     #[cfg(feature = "coverage")]
     #[test]
     fn tracker_matches_the_build() {
@@ -493,11 +600,23 @@ mod tests {
             None => assert!(!in_process::available()),
             Some(mut tracker) => {
                 let before = in_process::begin(tracker.window()).unwrap();
+                // Instrumented code outside ephyra, so in the selection.
+                let symbol = std::hint::black_box("_ZN3foo3barE");
+                let _ = std::hint::black_box(rustc_demangle::try_demangle(symbol));
                 let observation = tracker.observe(in_process::end(before, tracker.window()));
                 assert_eq!(tracker.inputs, 1);
                 let _ = observation;
                 let summary = tracker.summary(&model);
-                assert_eq!(summary.functions_total, tracker.selected.len());
+                // The growth curve counts as the totals do.
+                assert!(summary.counters_hit > 0, "{summary:?}");
+                let last = summary.growth.points.last().map_or(0, |p| p.1);
+                assert_eq!(last, summary.counters_hit as u64);
+                // One per identity: copies in several codegen units count once.
+                let all = model.functions();
+                let identities: std::collections::BTreeSet<_> =
+                    tracker.selected.iter().map(|&i| Identity::of(&all[i], i)).collect();
+                assert_eq!(summary.functions_total, identities.len());
+                assert!(summary.functions_total <= tracker.selected.len());
             },
         }
     }
