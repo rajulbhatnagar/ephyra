@@ -417,7 +417,10 @@ impl WorkerSpec {
     /// it ran: the counters are in the file. What a request that the worker retries
     /// on a fresh process ran on the first is the run's. Threads of the worker that
     /// run between requests are credited to the run; a worker that forks shares its
-    /// counters with its children.
+    /// counters with its children. A worker whose main thread waits for requests
+    /// other than in a read of its stdin or a poll (a JVM, a thread parked on a
+    /// futex) is never seen idle: the first two processes are each waited for up to
+    /// the startup timeout, then no process is waited for, with a warning.
     #[cfg(feature = "coverage")]
     pub fn llvm_coverage(mut self, binary: impl Into<PathBuf>) -> Self {
         self.llvm_binary = Some(binary.into());
@@ -1056,8 +1059,8 @@ impl Drop for Worker {
 
 /// The binary `WorkerSpec::llvm_coverage` names, found as the program is: a
 /// relative path with a directory part from the worker's working directory
-/// `cwd`, a bare name on the `PATH` the worker runs with (this process's when
-/// its environment sets none), else in `cwd`.
+/// `cwd`, a bare name on the `PATH` the worker runs with (`/bin:/usr/bin`,
+/// what execvp searches, when its environment sets none), else in `cwd`.
 #[cfg(feature = "coverage")]
 fn find_binary(binary: &Path, cwd: &Path, env: &Env) -> PathBuf {
     if binary.is_absolute() {
@@ -1069,14 +1072,12 @@ fn find_binary(binary: &Path, cwd: &Path, env: &Env) -> PathBuf {
             .into_iter()
             .find(|(key, _)| key == "PATH")
             .map(|(_, value)| value)
-            .or_else(|| std::env::var_os("PATH"));
-        let mut found =
-            path.iter().flat_map(std::env::split_paths).map(|dir| cwd.join(dir).join(binary));
-        let executable = |candidate: &PathBuf| {
-            use std::os::unix::fs::PermissionsExt;
-            candidate.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        };
-        if let Some(found) = found.find(executable) {
+            // What execvp searches without one (glibc's default path).
+            .unwrap_or_else(|| "/bin:/usr/bin".into());
+        let mut found = std::env::split_paths(&path).map(|dir| cwd.join(dir).join(binary));
+        if let Some(found) =
+            found.find(|candidate| candidate.is_file() && sys::executable(candidate))
+        {
             return found;
         }
     }
@@ -1574,6 +1575,24 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    /// The LLVM binary is found as the program is: a bare name on the worker's
+    /// `PATH`, or on execvp's default path without one, as an executable only; a
+    /// relative path from the worker's directory.
+    #[cfg(feature = "coverage")]
+    #[test]
+    fn the_llvm_binary_is_found_as_the_program_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sh = find_binary(Path::new("sh"), tmp.path(), &Env::clear());
+        assert!(sh == Path::new("/bin/sh") || sh == Path::new("/usr/bin/sh"), "{sh:?}");
+        std::fs::write(tmp.path().join("tool"), "").unwrap();
+        let env = Env::clear().set("PATH", tmp.path().as_os_str());
+        assert_eq!(find_binary(Path::new("tool"), Path::new("/"), &env), Path::new("/tool"));
+        assert_eq!(
+            find_binary(Path::new("./bin/child"), tmp.path(), &env),
+            tmp.path().join("./bin/child")
+        );
+    }
 
     #[cfg(feature = "coverage-model")]
     #[test]

@@ -202,8 +202,9 @@ All notable changes to `ephyra` are documented here. The format follows
   a names chunk or filenames table inflates no further than its declared
   size (names: at most 1 GiB in all), counts and sizes are checked against
   the bytes they describe, file names take at most 256 MiB, a region spans
-  at most 2^20 lines, and a counter expression evaluates each of its terms
-  once (a cyclic one counts 0).
+  at most 2^20 lines (a function whose regions span more than 2^22 in all,
+  or past 2^27 for the binary, is left without regions), and a counter
+  expression evaluates each of its terms once (a cyclic one counts 0).
 - `ephyra worker-shim python` writes `ephyra_worker.py`, a Python worker that
   answers requests and reports their line coverage through `sys.monitoring`
   (Python 3.12 or later): per request, or with `EPHYRA_SHIM_COVERAGE=novelty`

@@ -27,7 +27,9 @@
 //! every process once two were not, or once no process can be seen at all
 //! (no access to the file), with a note. A child that waits in another way
 //! (a thread parked on a futex) is never seen idle, and one that does more
-//! work from an event loop after its reply has it read part way.
+//! work from an event loop after its reply has it read part way. One
+//! blocked writing a full stderr pipe after its reply is read there, and
+//! the rest of what it runs after the reply is the next request's.
 //!
 //! What is credited to whom:
 //!
@@ -101,6 +103,8 @@ use super::{
 /// the worker waits for its first reply beyond the timeout: its startup
 /// timeout.
 const IDLE_WAIT: Duration = Duration::from_secs(1);
+/// The least a fresh process is waited for, whatever the startup timeout.
+const MIN_STARTUP: Duration = Duration::from_secs(2);
 /// After how many processes that were not idle in time no process is waited
 /// for.
 const MAX_UNIDLE: u32 = 2;
@@ -218,9 +222,12 @@ impl State {
 impl LlvmChild {
     /// A source for workers running `binary`, with a fresh profile directory
     /// of its own (mode 0700) under the system's temporary directory; a fresh
-    /// worker process is waited for as long as `startup`.
+    /// worker process is waited for as long as `startup` (at least
+    /// [`MIN_STARTUP`]), while it runs and is not waiting for a request.
     pub(crate) fn new(binary: PathBuf, startup: Duration) -> io::Result<LlvmChild> {
-        let dir = fresh_dir(&std::env::temp_dir())?;
+        // Absolute, as the worker may run in another directory.
+        let dir = fresh_dir(&std::path::absolute(std::env::temp_dir())?)?;
+        let startup = startup.max(MIN_STARTUP);
         let state = State {
             model: Arc::new(Model::new(Vec::new(), Some(SourceMap::default()))),
             layout: None,
@@ -353,17 +360,42 @@ impl LlvmChild {
         if p.file.is_some() {
             return Ok(());
         }
-        let path = self.path_of(p.pid);
-        let deadline = Instant::now() + self.startup;
-        let (file, header, records) = loop {
+        let (pid, mut start_time) = (p.pid, p.start_time);
+        let path = self.path_of(pid);
+        // `None` when not waiting; `Some(None)` when waiting without end.
+        let deadline = wait.then(|| Instant::now().checked_add(self.startup));
+        // A process seen waiting for its first request with no profile yet
+        // is looked at once more, then writes none.
+        let mut seen_waiting = false;
+        let read = loop {
             match read_profile(&path) {
-                Ok(read) => break read,
-                Err(Unread::Incomplete(_)) if wait && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(1));
+                Ok(read) => break Ok(read),
+                Err(Unread::Incomplete(why)) if deadline.is_some() => {
+                    if deadline.flatten().is_some_and(|d| Instant::now() >= d) {
+                        break Err(Unread::Incomplete(why));
+                    }
+                    match activity(pid, &mut start_time) {
+                        Activity::Gone => {
+                            break Err(Unread::Incomplete(format!("{why} (the process exited)")));
+                        },
+                        Activity::Waiting if seen_waiting => {
+                            break Err(Unread::Incomplete(format!(
+                                "{why} (the process waits for its first request without one)"
+                            )));
+                        },
+                        Activity::Waiting => seen_waiting = true,
+                        Activity::Busy | Activity::Unknown(_) => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        },
+                    }
                 },
-                Err(unread) => return Err(unread),
+                Err(unread) => break Err(unread),
             }
         };
+        if let Some(p) = state.process.as_mut() {
+            p.start_time = start_time;
+        }
+        let (file, header, records) = read?;
         match &state.layout {
             None => {
                 let mut notes = Vec::new();
@@ -379,9 +411,8 @@ impl LlvmChild {
                     && *first_records == records;
                 if !same {
                     return Err(Unread::Refused(format!(
-                        "the profile of worker process {} does not list the functions the \
-                         first one did: is it the same binary?",
-                        p.pid
+                        "the profile of worker process {pid} does not list the functions the \
+                         first one did: is it the same binary?"
                     )));
                 }
             },
@@ -443,6 +474,15 @@ impl LlvmChild {
                         notes.push(format!("the coverage mapping of {binary} is corrupt: {why}"));
                     })
                     .ok()
+                    .inspect(|m| {
+                        if m.skipped > 0 {
+                            notes.push(format!(
+                                "{} functions of {binary} are left without regions: their \
+                                 regions span too many lines",
+                                m.skipped
+                            ));
+                        }
+                    })
             },
             _ => {
                 notes.push(format!(
@@ -534,12 +574,12 @@ impl LlvmChild {
             return;
         }
         let pid = p.pid;
-        let deadline = Instant::now() + limit;
+        let deadline = Instant::now().checked_add(limit);
         let mut pause = Duration::from_micros(20);
         loop {
             match activity(pid, &mut p.start_time) {
                 Activity::Waiting | Activity::Gone => return,
-                Activity::Busy if Instant::now() < deadline => {
+                Activity::Busy if deadline.is_none_or(|d| Instant::now() < d) => {
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(1));
                 },
@@ -658,29 +698,50 @@ fn waiting(call: &str) -> bool {
 /// `/proc/<pid>/syscall`. `start_time` is when the process was first seen
 /// to start: a process with another start time holds a reused pid.
 fn activity(pid: u32, start_time: &mut Option<u64>) -> Activity {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+    if !alive(pid, start_time) {
         return Activity::Gone;
-    };
-    // The fields after the command name: the state is the 3rd, the start
-    // time the 22nd.
-    let fields: Vec<&str> = stat
-        .rsplit_once(')')
-        .map(|(_, rest)| rest.split_whitespace().collect())
-        .unwrap_or_default();
-    if matches!(fields.first(), Some(&("Z" | "X")) | None) {
-        return Activity::Gone;
-    }
-    let started = fields.get(19).and_then(|t| t.parse::<u64>().ok());
-    match (*start_time, started) {
-        (Some(known), Some(now)) if known != now => return Activity::Gone,
-        (None, Some(now)) => *start_time = Some(now),
-        _ => {},
     }
     match std::fs::read_to_string(format!("/proc/{pid}/syscall")) {
         Ok(call) if waiting(&call) => Activity::Waiting,
         Ok(_) => Activity::Busy,
+        // A process that exited since: its system call cannot be read.
+        Err(_) if !alive(pid, start_time) => Activity::Gone,
         Err(e) => Activity::Unknown(format!("/proc/{pid}/syscall: {e}")),
     }
+}
+
+/// Whether process `pid` runs, and is the one first seen to start at
+/// `start_time` (recorded on the first look): not a zombie, not gone, not
+/// another process with its pid.
+fn alive(pid: u32, start_time: &mut Option<u64>) -> bool {
+    // The command name, in parentheses, need not be UTF-8 and may hold
+    // anything: the fields follow its last `)`. The state is the 3rd, the
+    // start time the 22nd.
+    let Some((state, started)) =
+        std::fs::read(format!("/proc/{pid}/stat")).ok().as_deref().and_then(parse_stat)
+    else {
+        return false;
+    };
+    if matches!(state, b'Z' | b'X') {
+        return false;
+    }
+    match (*start_time, started) {
+        (Some(known), Some(now)) => known == now,
+        (None, now) => {
+            *start_time = now;
+            true
+        },
+        (Some(_), None) => true,
+    }
+}
+
+/// The state and the start time in the bytes of a `/proc/<pid>/stat`.
+fn parse_stat(stat: &[u8]) -> Option<(u8, Option<u64>)> {
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let mut fields = stat[close + 1..].split(u8::is_ascii_whitespace).filter(|f| !f.is_empty());
+    let state = *fields.next()?.first()?;
+    let started = fields.nth(18).and_then(|t| std::str::from_utf8(t).ok()?.parse().ok());
+    Some((state, started))
 }
 
 /// The profile at `path`, when it is complete: opened without following a
@@ -1290,6 +1351,74 @@ mod tests {
         warm.call_line(&request("zzz")).unwrap();
         let CaseCoverage::Missing(why) = source.end_case() else { panic!("not missing") };
         assert!(why.contains("could not be read"), "{why}");
+    }
+
+    /// The fields of `/proc/<pid>/stat` follow the command name's last `)`, which
+    /// need not be UTF-8.
+    #[test]
+    fn stat_is_read_whatever_the_command_name() {
+        let mut stat = b"42 (w\xd0) (x".to_vec();
+        stat.extend_from_slice(b") S 1 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 123456 0 0");
+        assert_eq!(parse_stat(&stat), Some((b'S', Some(123456))));
+        assert_eq!(parse_stat(b"42 (w) Z"), Some((b'Z', None)));
+        assert_eq!(parse_stat(b"42 (w"), None);
+        let mut known = None;
+        assert!(alive(std::process::id(), &mut known) && known.is_some());
+        let mut other = known.map(|t| t + 1);
+        assert!(!alive(std::process::id(), &mut other), "another start time is another process");
+    }
+
+    /// A process that will not write a profile is not waited for to the end of the
+    /// startup timeout: not one that exited, nor one waiting for its first request.
+    #[test]
+    fn a_process_without_a_profile_is_not_waited_for() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        for program in ["true", "cat"] {
+            let source =
+                LlvmChild::new(dir.path().join("no-such-binary"), Duration::from_secs(60)).unwrap();
+            assert!(source.dir.is_absolute());
+            let mut process = std::process::Command::new(program)
+                .stdin(std::process::Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            source.starting();
+            source.started(process.id());
+            source.start_run();
+            std::thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            source.begin_case();
+            source.sending();
+            let waited = started.elapsed();
+            let CaseCoverage::Missing(why) = source.end_case() else { panic!("not missing") };
+            let _ = process.kill();
+            let _ = process.wait();
+            assert!(waited < Duration::from_secs(5), "{program}: waited {waited:?}");
+            let expected = if program == "true" { "exited" } else { "waits for its first request" };
+            assert!(why.contains(expected), "{program}: {why}");
+        }
+    }
+
+    /// A worker with no startup limit, or a zero one, is read as any other.
+    #[test]
+    fn startup_timeouts_of_zero_and_without_end_are_read() {
+        let Some(child) = child() else {
+            return;
+        };
+        for startup in [Duration::ZERO, Duration::MAX] {
+            let spec = WorkerSpec::new(child)
+                .llvm_coverage(child)
+                .state_dir(None)
+                .startup_timeout(startup)
+                .restart(Restart::EveryCase);
+            let mut worker = Worker::spawn(spec).unwrap_or_else(|f| panic!("{f}"));
+            let source = worker.coverage_source().0;
+            source.start_run();
+            let deltas = cases(&mut worker, &*source, &["zzz", "12"]);
+            assert!(deltas.iter().all(|d| !d.is_empty()), "{startup:?}");
+            assert!(source.health().is_empty(), "{startup:?}: {:?}", source.health());
+        }
     }
 
     /// A profile of a version not in the table is refused, with a note, and every
