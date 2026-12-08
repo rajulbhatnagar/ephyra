@@ -304,6 +304,9 @@ The full list is in the `config` module documentation.
 - `coverage-force`: assume the build is instrumented when the build script
   cannot see the flag (profile rustflags, `cargo rustc -- …`). An
   uninstrumented binary then fails to link, by design.
+- `worker` (Linux): `ephyra::worker`, a driver for a long-lived worker
+  process spoken to in JSON lines, so a property can test a program in
+  another language. Implies `json`.
 
 Uninstrumented builds compile the coverage API to no-ops. The `coverage`
 module documentation covers setup (`RUST_TEST_THREADS=1`,
