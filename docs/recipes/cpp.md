@@ -82,10 +82,11 @@ Run it on one test thread, for exact attribution:
 
 ## 4. Check attribution
 
-The report's `coverage:` line names the filter and counts its functions. C++
-functions are counted one per mangled symbol: a constructor's or destructor's
-variants (`C1`, `C2`, `D0`, ...) are separate functions, shown with their
-variant (`Foo::Foo() [C1]`). A function with internal linkage keeps its file
+The report's `coverage:` line names the filter and counts its functions, one
+per function the profile records (copies of one function compiled into
+several objects count once). A constructor's or destructor's variants (`C1`,
+`C2`, `D0`, ...) are separate functions, shown with their variant
+(`Foo::Foo() [C1]`). A function with internal linkage keeps its file
 (`ada.cpp: ada::helpers::trim()`). If the line says no functions matched,
 the counters were not found: see the traps.
 

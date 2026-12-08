@@ -109,8 +109,8 @@
 //! # Features
 //!
 //! `coverage` is `coverage-model` plus the in-process reader of this
-//! binary's own counters and mapping (and its `object`, `miniz_oxide` and
-//! `rustc-demangle` dependencies). `coverage-model` alone builds what reads
+//! binary's own counters and mapping (and its `object`, `miniz_oxide`,
+//! `rustc-demangle` and `cpp_demangle` dependencies). `coverage-model` alone builds what reads
 //! coverage (the tracker, the targets, fault localization, the grid and the
 //! coverage part of the report) without that reader; a run that asks for
 //! coverage then warns that it is unavailable and collects none.

@@ -194,6 +194,11 @@ where
             }
             return None;
         }
+        // Held from here: building the model and the tracker runs this
+        // binary's own instrumented code, which would otherwise land in the
+        // deltas of a run another thread is observing. Dropped on any early
+        // return.
+        let guard = crate::coverage::lock();
         let model = in_process::model()?;
         let property_type = std::any::type_name::<P>();
         let filter = if settings.filter.is_empty() {
@@ -225,7 +230,6 @@ where
                 ) {
                     self.report.warn("coverage_filter", warning);
                 }
-                let guard = crate::coverage::lock();
                 self.exec.coverage.targets = targets;
                 if self.config.coverage.html.is_some() {
                     self.exec.coverage.grid =
