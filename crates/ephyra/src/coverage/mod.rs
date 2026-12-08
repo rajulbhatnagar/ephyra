@@ -138,6 +138,9 @@ pub(crate) mod model;
 #[cfg(feature = "coverage")]
 #[cfg_attr(not(ephyra_instrumented), allow(dead_code))]
 mod names;
+#[cfg(feature = "coverage")]
+#[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+pub(crate) mod profraw;
 pub mod source;
 pub(crate) mod targets;
 pub(crate) mod tracker;
