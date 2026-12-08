@@ -78,7 +78,17 @@ pub(crate) fn read_current_exe() -> Result<Mapping, String> {
     }
 }
 
-/// Parse the two sections.
+/// The largest filenames table inflated, in bytes.
+const MAX_FILENAMES: usize = 256 << 20;
+
+/// The most lines one region may span: a region over more is corrupt (the
+/// grid and the line counts visit each of its lines).
+pub(crate) const MAX_REGION_LINES: u64 = 1 << 20;
+
+/// Parse the two sections. They need not be trusted (the binary of a worker,
+/// say): sizes and counts are checked against the bytes they describe, the
+/// filenames tables inflate to at most their declared size, and a region
+/// spans at most [`MAX_REGION_LINES`] lines; anything else is an error.
 pub(crate) fn parse(covmap: &[u8], covfun: &[u8]) -> Result<Mapping, String> {
     let mut mapping = Mapping::default();
     // filenames_ref -> indices into mapping.files
@@ -122,19 +132,24 @@ fn decode_filenames(blob: &[u8], version: u32) -> Result<Vec<String>, String> {
     let (uncompressed_len, pos) = uleb(blob, pos)?;
     let (compressed_len, pos) = uleb(blob, pos)?;
     let raw: Vec<u8> = if compressed_len > 0 {
-        let packed = blob.get(pos..pos + compressed_len as usize).ok_or("truncated filenames")?;
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, uncompressed_len as usize)
+        let declared = usize::try_from(uncompressed_len)
+            .ok()
+            .filter(|&n| n <= MAX_FILENAMES)
+            .ok_or_else(|| format!("filenames table of {uncompressed_len} bytes"))?;
+        let packed = span(blob, pos, compressed_len).ok_or("truncated filenames")?;
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(packed, declared)
             .map_err(|e| format!("filenames inflate: {e:?}"))?
     } else {
         blob.get(pos..).ok_or("truncated filenames")?.to_vec()
     };
-    let mut names = Vec::with_capacity(count as usize);
+    // Each name takes at least a byte, its length.
+    let mut names = Vec::with_capacity(bounded(count, raw.len()));
     let mut at = 0;
     for _ in 0..count {
         let (len, next) = uleb(&raw, at)?;
-        let bytes = raw.get(next..next + len as usize).ok_or("truncated file name")?;
+        let bytes = span(&raw, next, len).ok_or("truncated file name")?;
         names.push(String::from_utf8_lossy(bytes).into_owned());
-        at = next + len as usize;
+        at = next + bytes.len();
     }
     // Version 6 and later put the compilation directory first and store
     // the other names relative to it when they are not absolute.
@@ -164,7 +179,8 @@ fn decode_counter(encoded: u64) -> Result<Counter, String> {
 
 fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, String> {
     let (file_count, mut pos) = uleb(data, 0)?;
-    let mut files = Vec::with_capacity(file_count as usize);
+    // Each file id and each expression operand takes at least a byte.
+    let mut files = Vec::with_capacity(bounded(file_count, data.len()));
     for _ in 0..file_count {
         let (index, next) = uleb(data, pos)?;
         pos = next;
@@ -172,7 +188,7 @@ fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, Strin
     }
     let (expression_count, next) = uleb(data, pos)?;
     pos = next;
-    let mut expressions = Vec::with_capacity(expression_count as usize);
+    let mut expressions = Vec::with_capacity(bounded(expression_count, data.len() / 2));
     for _ in 0..expression_count {
         let (lhs, next) = uleb(data, pos)?;
         let (rhs, next) = uleb(data, next)?;
@@ -222,7 +238,15 @@ fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, Strin
             let (num_lines, next) = uleb(data, next)?;
             let (end_col, next) = uleb(data, next)?;
             pos = next;
-            line += line_delta;
+            line = line.checked_add(line_delta).ok_or("region line out of range")?;
+            if num_lines > MAX_REGION_LINES {
+                return Err(format!("a region spans {num_lines} lines"));
+            }
+            let (Ok(start_line), Ok(end_line)) =
+                (u32::try_from(line), u32::try_from(line + num_lines))
+            else {
+                return Err("region line out of range".to_string());
+            };
             let mut end_col = end_col as u32;
             if end_col & (1 << 31) != 0 {
                 kind = Kind::Gap;
@@ -236,9 +260,9 @@ fn decode_function(data: &[u8], table: &[usize]) -> Result<MappedFunction, Strin
             regions.push(Region {
                 kind,
                 file,
-                start_line: line as u32,
+                start_line,
                 start_col,
-                end_line: (line + num_lines) as u32,
+                end_line,
                 end_col,
                 counter,
                 false_counter,
@@ -263,6 +287,18 @@ pub(crate) fn uleb(bytes: &[u8], mut pos: usize) -> Result<(u64, usize), String>
         }
         shift += 7;
     }
+}
+
+/// `count` items, each taking at least one of `room` bytes: a capacity that
+/// a corrupt count cannot inflate.
+fn bounded(count: u64, room: usize) -> usize {
+    usize::try_from(count).map_or(room, |n| n.min(room))
+}
+
+/// The `len` bytes of `bytes` at `pos`, when they are there.
+fn span(bytes: &[u8], pos: usize, len: u64) -> Option<&[u8]> {
+    let len = usize::try_from(len).ok()?;
+    bytes.get(pos..pos.checked_add(len)?)
 }
 
 fn u32_at(bytes: &[u8], pos: usize) -> Result<u32, String> {
@@ -412,6 +448,116 @@ mod tests {
         assert!(parse(&covmap, &covfun).unwrap_err().contains("version 2"));
         let (covmap, covfun) = sample();
         assert!(parse(&covmap, &covfun[..covfun.len() - 9]).is_err());
+    }
+
+    /// The sections come from a binary that need not be trusted: counts that
+    /// promise more than the bytes hold, a filenames table that inflates past
+    /// its size, a region that spans every line, and sizes that overflow are
+    /// errors, not panics or allocations of what they promise.
+    #[test]
+    fn untrusted_sizes_are_errors() {
+        let covmap_of = |blob: &[u8]| {
+            let mut covmap = Vec::new();
+            covmap.extend_from_slice(&0u32.to_le_bytes());
+            covmap.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+            covmap.extend_from_slice(&0u32.to_le_bytes());
+            covmap.extend_from_slice(&6u32.to_le_bytes());
+            covmap.extend(blob);
+            covmap
+        };
+        // A table of u64::MAX names.
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, u64::MAX);
+        put_uleb(&mut blob, 1);
+        put_uleb(&mut blob, 0);
+        blob.push(0);
+        assert!(parse(&covmap_of(&blob), &[]).is_err());
+        // A table declaring 16 bytes that inflate to 8 MiB.
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&vec![1u8; 8 << 20], 10);
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, 1);
+        put_uleb(&mut blob, 16);
+        put_uleb(&mut blob, compressed.len() as u64);
+        blob.extend(&compressed);
+        assert!(parse(&covmap_of(&blob), &[]).is_err());
+        // A table declaring u64::MAX bytes, and one whose compressed size overflows.
+        for (uncompressed, packed) in [(u64::MAX, compressed.len() as u64), (16, u64::MAX)] {
+            let mut blob = Vec::new();
+            put_uleb(&mut blob, 1);
+            put_uleb(&mut blob, uncompressed);
+            put_uleb(&mut blob, packed);
+            blob.extend(&compressed);
+            assert!(parse(&covmap_of(&blob), &[]).is_err());
+        }
+        // A name whose length overflows.
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, 1);
+        put_uleb(&mut blob, 11);
+        put_uleb(&mut blob, 0);
+        put_uleb(&mut blob, u64::MAX);
+        blob.push(b'x');
+        assert!(parse(&covmap_of(&blob), &[]).is_err());
+
+        let (covmap, _) = sample();
+        let filenames_ref = super::super::names::name_ref(&filenames_blob(&["/work", "src/lib.rs"]));
+        let covfun_of = |data: &[u8]| {
+            let mut covfun = Vec::new();
+            covfun.extend_from_slice(&0x1111u64.to_le_bytes());
+            covfun.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            covfun.extend_from_slice(&0x2222u64.to_le_bytes());
+            covfun.extend_from_slice(&filenames_ref.to_le_bytes());
+            covfun.extend(data);
+            covfun
+        };
+        // u64::MAX files, then u64::MAX expressions.
+        let mut data = Vec::new();
+        put_uleb(&mut data, u64::MAX);
+        put_uleb(&mut data, 1);
+        assert!(parse(&covmap, &covfun_of(&data)).is_err());
+        let mut data = Vec::new();
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, u64::MAX);
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 1);
+        assert!(parse(&covmap, &covfun_of(&data)).is_err());
+        // Expressions that double at every level evaluate in bounded time.
+        let mut data = Vec::new();
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, 64);
+        put_uleb(&mut data, (0 << 2) | 1);
+        put_uleb(&mut data, (0 << 2) | 1);
+        for e in 0..63u64 {
+            put_uleb(&mut data, (e << 2) | 3);
+            put_uleb(&mut data, (e << 2) | 3);
+        }
+        put_uleb(&mut data, 1);
+        put_uleb(&mut data, (63 << 2) | 3);
+        for v in [1, 1, 0, 2] {
+            put_uleb(&mut data, v);
+        }
+        let mapping = parse(&covmap, &covfun_of(&data)).unwrap();
+        let f = &mapping.functions[0];
+        let started = std::time::Instant::now();
+        let _ = f.line_counts(&[1]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // A region over four billion lines, and line numbers that overflow.
+        for (line_delta, num_lines) in [(1, u64::from(u32::MAX)), (u64::MAX, 0)] {
+            let mut data = Vec::new();
+            put_uleb(&mut data, 1);
+            put_uleb(&mut data, 1);
+            put_uleb(&mut data, 0);
+            put_uleb(&mut data, 2);
+            for _ in 0..2 {
+                put_uleb(&mut data, 1);
+                put_uleb(&mut data, line_delta);
+                put_uleb(&mut data, 1);
+                put_uleb(&mut data, num_lines);
+                put_uleb(&mut data, 2);
+            }
+            assert!(parse(&covmap, &covfun_of(&data)).is_err(), "{line_delta} {num_lines}");
+        }
     }
 
     #[cfg(ephyra_instrumented)]

@@ -202,7 +202,8 @@ pub(crate) struct MappedFunction {
 impl MappedFunction {
     /// Evaluate a counter over the function's counter values.
     pub fn eval(&self, counter: Counter, values: &[u64]) -> u64 {
-        self.eval_at(counter, values, 0)
+        let mut steps = 0;
+        self.eval_at(counter, values, 0, &mut steps)
     }
 
     /// The count of every line the function's code covers, as
@@ -238,8 +239,12 @@ impl MappedFunction {
         lines.into_iter().map(|(key, (count, _, _))| (key, count)).collect()
     }
 
-    fn eval_at(&self, counter: Counter, values: &[u64], depth: usize) -> u64 {
-        if depth > 4096 {
+    /// `counter`'s value; past 4096 levels or [`MAX_EVAL_STEPS`] terms (an
+    /// expression a corrupt mapping makes cyclic, or doubles at every level),
+    /// what is left counts 0.
+    fn eval_at(&self, counter: Counter, values: &[u64], depth: usize, steps: &mut usize) -> u64 {
+        *steps += 1;
+        if depth > 4096 || *steps > MAX_EVAL_STEPS {
             return 0;
         }
         match counter {
@@ -249,8 +254,8 @@ impl MappedFunction {
                 let Some(&(l, r)) = self.expressions.get(i as usize) else {
                     return 0;
                 };
-                let (l, r) =
-                    (self.eval_at(l, values, depth + 1), self.eval_at(r, values, depth + 1));
+                let l = self.eval_at(l, values, depth + 1, steps);
+                let r = self.eval_at(r, values, depth + 1, steps);
                 if matches!(counter, Counter::Add(_)) {
                     l.saturating_add(r)
                 } else {
@@ -260,6 +265,9 @@ impl MappedFunction {
         }
     }
 }
+
+/// The most terms one evaluation of a counter expression visits.
+const MAX_EVAL_STEPS: usize = 1 << 16;
 
 /// Which source regions the model's functions stand for: the file names
 /// and, per function, its regions when they are known.
