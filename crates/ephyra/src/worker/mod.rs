@@ -651,7 +651,8 @@ impl Worker {
     /// source for [`Config::coverage_source`](crate::Config::coverage_source). Take it
     /// before the property's closure moves the worker. The format is the generic wire
     /// format of [`coverage::wire`](crate::coverage::wire); `ephyra worker-shim python`
-    /// writes out a Python worker that speaks it.
+    /// writes out a Python worker that speaks it. A [Node worker](WorkerSpec::node)'s
+    /// coverage is V8's, which the driver takes itself after each reply.
     ///
     /// With [`WorkerSpec::llvm_coverage`], the source reads the worker's own LLVM
     /// counters instead, and the `ephyra` key of its replies is ignored.

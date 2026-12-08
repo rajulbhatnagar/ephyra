@@ -96,6 +96,9 @@ jobs:
       - run: cargo test -p ephyra --features worker,coverage-model --lib --test worker_contract --test reports --test report_contract --test python_shim
       # The LLVM child source: builds a continuous-mode child with this rustc.
       - run: cargo test -p ephyra --features worker,coverage --lib coverage::
+      # Node workers and their V8 block coverage under the runner's node (the test
+      # says so and skips without one).
+      - run: cargo test -p ephyra --features worker,coverage-model --test node_worker
 
   coverage:
     name: Coverage feature (instrumented and not)

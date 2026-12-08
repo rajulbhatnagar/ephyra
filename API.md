@@ -390,6 +390,13 @@ llvm-args=-runtime-counter-relocation` (rustc) or `-fprofile-instr-generate
 -fcoverage-mapping -mllvm -runtime-counter-relocation` (clang). Raw profile versions 10
 and 11 (LLVM 19 to 23) are read; another is refused with a `coverage_source` warning.
 
+`WorkerSpec::node("harness.js")` drives a Node module (CommonJS or ESM) whose exported
+function (`module.exports`, `default` or `handle`) takes each input; a throw becomes the
+output `{"exception","message"}`. Its `coverage_source()` reports each request's lines
+with block counts (`coverage source: node (block counts)`), from V8's precise coverage
+taken over the DevTools protocol through the worker's stdio: no port is opened. Covered:
+`file:` scripts outside `node_modules`; module bodies run at load and are no input's.
+
 ## The `ephyra` command
 
 `cargo install ephyra-cli`.
