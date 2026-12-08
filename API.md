@@ -389,6 +389,7 @@ continuous mode and reads its own counters per input (`coverage source: llvm chi
 llvm-args=-runtime-counter-relocation` (rustc) or `-fprofile-instr-generate
 -fcoverage-mapping -mllvm -runtime-counter-relocation` (clang). Raw profile versions 10
 and 11 (LLVM 19 to 23) are read; another is refused with a `coverage_source` warning.
+
 A JVM under the JaCoCo agent (jars supplied by the user): `ephyra worker-shim java` writes
 `EphyraWorker.java` and `MapGen.java`; compile them onto the classpath (`MapGen` with JaCoCo
 core and ASM), and spawn

@@ -77,9 +77,9 @@ pub(super) fn jvm_env(
 /// The handler is a public class (in the default package too) with
 /// `public static String handle(String input)`: the input
 /// is the request's JSON text, and it returns the output's. What it throws becomes the
-/// output `{"exception": "<class>", "message": "<text>"}`, and the innermost frame of
-/// its root cause in a covered class is where the request failed, for fault
-/// localization. Whatever it prints goes to stderr.
+/// output `{"exception": "<class>", "message": "<text>"}` of its root cause (the
+/// innermost cause, at most 16 deep), and the innermost frame of that cause in a
+/// covered class is where the request failed, for fault localization. Whatever it prints goes to stderr.
 ///
 /// ```no_run
 /// use ephyra::worker::{Java, Worker, WorkerSpec};
@@ -197,7 +197,9 @@ impl Java {
     }
 
     /// Append JVM options (`-Xmx512m`), given before the agent, to the worker and to
-    /// `MapGen`.
+    /// `MapGen`. A debugger's `-agentlib:jdwp` would attach to `MapGen` first (and with
+    /// `suspend=y` hold it until [`table_timeout`](Self::table_timeout)); give it with
+    /// `Env::set("JDK_JAVA_OPTIONS", ..)` only once the table is built, or not at all.
     pub fn jvm_args<A: Into<OsString>>(mut self, args: impl IntoIterator<Item = A>) -> Self {
         self.jvm_args.extend(args.into_iter().map(Into::into));
         self
@@ -300,7 +302,8 @@ pub(super) fn prepare(
             Tail::default(),
         ));
     }
-    let classpath: Vec<&PathBuf> = java.classpath.iter().chain(&java.tools).collect();
+    // The tools first: an ASM or JaCoCo of the code under test must not shadow them.
+    let classpath: Vec<&PathBuf> = java.tools.iter().chain(&java.classpath).collect();
     let mut mapgen = WorkerSpec::new(&java.program)
         .args(java.jvm_args.iter().cloned())
         .args(["-cp".into(), Java::joined(&classpath), OsString::from("MapGen")])

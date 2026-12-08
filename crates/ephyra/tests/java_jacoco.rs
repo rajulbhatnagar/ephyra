@@ -476,3 +476,65 @@ fn a_linked_directory_is_read_and_a_file_that_is_no_jar_skipped() {
     assert!(notes[0].starts_with("2 class files or classpath entries"), "{notes:?}");
     assert!(notes[0].contains("(the first: linked/demo/self)"), "{notes:?}");
 }
+
+/// An ASM on the classpath of the code under test (an older one a dependency pulls in)
+/// does not shadow the one `MapGen` reads classes with: the table is whole.
+#[test]
+fn the_tools_come_before_the_classpath() {
+    let Some(jars) = ready() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    setup(dir, &jars);
+    std::fs::create_dir_all(dir.join("shadow-src/org/objectweb/asm")).unwrap();
+    std::fs::write(
+        dir.join("shadow-src/org/objectweb/asm/ClassReader.java"),
+        "package org.objectweb.asm;\npublic class ClassReader {}\n",
+    )
+    .unwrap();
+    javac(&["-d", "shadow", "shadow-src/org/objectweb/asm/ClassReader.java"], dir);
+    let java = Java::new("demo.Harness", &jars.agent, "demo.*")
+        .classpath(["classes", "shadow", "glue"])
+        .tools(jars.tools.iter().cloned())
+        .sources(["src"]);
+    let spec = WorkerSpec::java(java).env(Env::clear()).state_dir(None).cwd(dir);
+    let worker = Arc::new(Mutex::new(Worker::spawn(spec).unwrap_or_else(|f| f.fail())));
+    let source = worker.lock().unwrap().coverage_source();
+    let mut config = Config::default()
+        .seed(1)
+        .tests(1)
+        .no_regressions()
+        .name("java_shadow")
+        .coverage_source(source);
+    config.coverage.targets_file = None;
+    config.coverage.targets =
+        (1..=16).map(|l| CoverageTarget::new("demo/Target.java", l..=l)).collect();
+    let report = check(&config, gens::constant("12".to_string()), move |s: String| {
+        let out: Value = worker.lock().unwrap().call(&s).unwrap_or_else(|f| f.fail());
+        assert!(out.is_string(), "{out}");
+    });
+    let text = report.to_string();
+    let hit: Vec<u32> = report
+        .coverage
+        .as_ref()
+        .unwrap()
+        .targets
+        .iter()
+        .filter(|t| t.hits > 0)
+        .map(|t| t.target.begin_line)
+        .collect();
+    assert_eq!(hit, [4, 5], "{text}");
+    assert!(report.health.iter().all(|w| w.kind != "coverage_source"), "{text}");
+}
+
+/// A Java worker's coverage is JaCoCo's: asking for the LLVM child's too fails the
+/// spawn (before `MapGen` runs), instead of reading neither.
+#[cfg(feature = "coverage")]
+#[test]
+fn a_java_worker_with_llvm_coverage_is_refused() {
+    let java = Java::new("demo.Harness", "agent.jar", "demo.*").classpath(["classes"]);
+    let spec = WorkerSpec::java(java).llvm_coverage("java").env(Env::clear()).state_dir(None);
+    let failure = Worker::spawn(spec).unwrap_err();
+    assert!(failure.to_string().contains("cannot also have llvm_coverage"), "{failure}");
+}

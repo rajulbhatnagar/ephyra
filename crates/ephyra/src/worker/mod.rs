@@ -556,6 +556,19 @@ impl Worker {
             spec.state_dir.as_deref().filter(|d| d.is_relative()).map(|_| here.clone());
         spec.cwd = Some(spec.cwd.map_or_else(|| here.clone(), |dir| here.join(dir)));
         spec.state_dir = spec.state_dir.map(|dir| here.join(dir));
+        // The two sources would both claim the run's coverage, and only one is read.
+        #[cfg(feature = "coverage")]
+        if spec.java.is_some() && spec.llvm_binary.is_some() {
+            return Err(WorkerFailure {
+                kind: FailureKind::Spawn(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a Java worker's coverage is JaCoCo's: it cannot also have llvm_coverage",
+                )),
+                request: 0,
+                served: 0,
+                stderr: Tail::default(),
+            });
+        }
         #[cfg(feature = "coverage")]
         let llvm = match spec.llvm_binary.as_mut() {
             Some(binary) => {
@@ -650,7 +663,7 @@ impl Worker {
     /// format of [`coverage::wire`](crate::coverage::wire); `ephyra worker-shim python`
     /// writes out a Python worker that speaks it.
     ///
-    /// With [`WorkerSpec::llvm_coverage`], the source reads the worker's own LLVM
+    /// With `WorkerSpec::llvm_coverage` (feature `coverage`), the source reads the worker's own LLVM
     /// counters instead, and the `ephyra` key of its replies is ignored.
     #[cfg(feature = "coverage-model")]
     pub fn coverage_source(&self) -> crate::config::SourceHandle {
