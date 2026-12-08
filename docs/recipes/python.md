@@ -51,9 +51,12 @@ ephyra_worker.serve(lambda s: rle.decode(rle.encode(s)), targets=[rle])
 - `targets` are modules, packages (every file below them) or paths whose functions are
   covered. Module and class bodies run at import, before any request, and are not
   covered.
-- `EPHYRA_SHIM_COVERAGE` (set it with `Env::set`): `cases`, the default, reports each
-  request's lines; `novelty` reports each line once per worker process, near free, with
-  no per-input coverage and so no fault localization; `off` reports none.
+- `EPHYRA_SHIM_COVERAGE`: `cases`, the default, reports each request's lines; `novelty`
+  reports each line once per worker process, much cheaper, with no per-input coverage
+  and so no fault localization (the report says `novelty only`); each new run then
+  starts a fresh worker, a spawn on the `worker:` line. `off` reports none.
+  Set it for the worker with `Env::set`, not in the test's own environment, where ephyra
+  reads `EPHYRA_*` variables as its settings and warns about this one (`config_env`).
 
 ## 3. The property
 

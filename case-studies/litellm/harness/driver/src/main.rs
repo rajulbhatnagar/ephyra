@@ -543,6 +543,9 @@ impl Case {
 fn spawn_worker(build: &Path, out: &Path) -> Worker {
     let py = std::env::var_os("LITELLM_PY").expect("source env.sh first");
     let src = PathBuf::from(std::env::var_os("LITELLM_SRC").expect("source env.sh first"));
+    // Set for the worker only: an `EPHYRA_*` variable in this process's environment
+    // is read as one of ephyra's settings, and an unknown one is warned about.
+    let shim_coverage = std::env::var_os("LITELLM_SHIM_COVERAGE").unwrap_or_else(|| "cases".into());
     let spec = WorkerSpec::new(py)
         .args([build.join("harness/worker.py")])
         .cwd(build)
@@ -555,14 +558,15 @@ fn spawn_worker(build: &Path, out: &Path) -> Worker {
             "LITELLM_TELEMETRY",
             "LITELLM_LOG",
             "NO_PROXY",
-            "EPHYRA_SHIM_COVERAGE",
             "LANG",
-        ]))
+        ]).set("EPHYRA_SHIM_COVERAGE", shim_coverage))
         .timeout(Duration::from_secs(60))
         .startup_timeout(Duration::from_secs(180))
         // a clean exit at stop, for the mock server's shutdown
         .grace(Duration::from_secs(30))
         .max_message(16 << 20)
+        // room for the stacks faulthandler dumps before a hang (worker.py, `answer`)
+        .stderr_tail(64 << 10)
         .state_dir(Some(out.join("workers")))
         // the coverage grid shows litellm's own files, nothing else of the build
         .source_roots([src.join("litellm")]);
@@ -704,6 +708,7 @@ fn main() {
 
     let mut worker = spawn_worker(&build, &out);
     let source = worker.coverage_source();
+    let mut warned = 0;
     let providers = ["anthropic", "openai", "gemini", "bedrock"];
     let mut round: u64 = 0;
     // keep some time for shrinking and a clean worker exit
@@ -751,6 +756,13 @@ fn main() {
         stats.cases += report.tests;
         // the report, with its `coverage source:`, `missing coverage:` and `worker:` lines
         eprintln!("{report}");
+        // what the workers did that no input was blamed for (deaths between cases, a
+        // failure a fresh worker did not repeat)
+        for w in &worker.warnings()[warned..] {
+            eprintln!("worker warning: {w}");
+        }
+        warned = worker.warnings().len();
+        eprintln!("worker stats: {:?}", worker.stats());
         if let (Some(sig), Some((msg, case))) = (first, minimal) {
             if !report.passed() {
                 if sig.starts_with("harness__") {

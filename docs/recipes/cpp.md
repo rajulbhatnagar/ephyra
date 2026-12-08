@@ -5,7 +5,8 @@ crate, or a library the `cc` crate compiles) can have ephyra read that code's
 coverage in-process, the way it reads Rust's. clang instruments the C/C++
 objects, clang's profile runtime is linked in, and the `coverage-force`
 feature tells ephyra the counters are there. Rust itself can stay
-uninstrumented, so the counters are the C/C++ code's alone.
+uninstrumented, so the counters are the C/C++ code's alone. For a C or C++
+program that runs as a process of its own, see [llvm-child.md](llvm-child.md).
 
 The working examples are [`case-studies/sqlite/coverage`](../../case-studies/sqlite/coverage)
 (C, Linux and macOS) and [`case-studies/ada/coverage`](../../case-studies/ada/coverage)

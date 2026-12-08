@@ -23,8 +23,8 @@ release (`[profile.release]` in the test crate): many bugs show up first as
 a failed `debug_assert!` or an overflow.
 
 For a system that isn't Rust (a database, a compiler, a CLI), write a small
-Rust test crate that drives it through its API, its command line or a
-connection.
+Rust test crate that drives it through its API, its command line, a
+connection or a worker process (§4, "Testing code in other languages").
 
 ## 2. Decide what correct means before you generate anything
 
@@ -86,11 +86,36 @@ separate test crate, set `EPHYRA_COVERAGE_FILTER=<crate under test>` (the
 default tracks the test crate itself), use `cargo test -- --show-output` to see
 the report of a passing `#[ephyra::test]`, and check the report's `coverage:`
 line names that crate; `.ephyra/coverage/<property>.html` shows files and
-lines. These counters belong to the test process. If the driver starts a
-child process or calls a server, collect coverage in that process with its
-own runtime tools before using uncovered lines to guide the generator.
-C or C++ code linked into the test binary can be covered in-process too:
-[docs/recipes/cpp.md](docs/recipes/cpp.md).
+lines. These counters belong to the test process; for code in another
+process, see the next section.
+
+### Testing code in other languages
+
+For a system that is not Rust, drive it from a property through
+`ephyra::worker` (feature `worker`, Linux): a long-lived worker process that
+answers one JSON request per line, with a timeout per input, crash and hang
+reports of their own, and a fresh worker after a failure. With
+`Worker::coverage_source()` the report's coverage, targets, fault localization
+and grid are the worker's code's. Check the report's `coverage source:` line
+names the worker's runtime and `missing coverage:` is 0. One page per
+language, each with the build, the worker, the property, the check of
+attribution and the traps:
+
+| Code under test | Page | Coverage source |
+|---|---|---|
+| C or C++ linked into the test binary | [docs/recipes/cpp.md](docs/recipes/cpp.md) | in-process (no worker) |
+| A C, C++ or Rust program built with LLVM coverage | [docs/recipes/llvm-child.md](docs/recipes/llvm-child.md) | `llvm child (regions)` |
+| Python 3.12 or later | [docs/recipes/python.md](docs/recipes/python.md) | `python (lines)` |
+| Node.js | [docs/recipes/node.md](docs/recipes/node.md) | `node (block counts)` |
+| Java, under the JaCoCo agent | [docs/recipes/java.md](docs/recipes/java.md) | `jacoco (probes)` |
+
+Anything else (Go, Ruby, a shell): a worker that follows the
+protocol (API.md, "Worker processes") gets the driver but no coverage, unless
+it reports its own in the wire format (API.md, "Coverage from a worker").
+Whatever a worker prints to stderr ends up in failure messages and reports;
+never let generated input choose the program, its arguments or its working
+directory. [`case-studies/litellm/harness`](case-studies/litellm/harness)
+drives a large Python library this way.
 
 ## 5. When a property fails
 
