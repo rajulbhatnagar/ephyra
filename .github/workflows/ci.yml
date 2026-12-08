@@ -50,6 +50,7 @@ jobs:
       - run: cargo clippy -p ephyra --all-targets --no-default-features --features coverage-model -- -D warnings
       - run: cargo clippy -p ephyra --all-targets --features worker -- -D warnings
       - run: cargo clippy -p ephyra --all-targets --no-default-features --features worker,coverage-model -- -D warnings
+      - run: cargo clippy -p ephyra --all-targets --features worker,coverage -- -D warnings
 
   test:
     name: Test (${{ matrix.os }})
@@ -93,6 +94,8 @@ jobs:
       # lines and the Python shim under the runner's python3 (3.12 or later; the
       # shim test says so and skips otherwise).
       - run: cargo test -p ephyra --features worker,coverage-model --lib --test worker_contract --test reports --test report_contract --test python_shim
+      # The LLVM child source: builds a continuous-mode child with this rustc.
+      - run: cargo test -p ephyra --features worker,coverage --lib coverage::
 
   coverage:
     name: Coverage feature (instrumented and not)

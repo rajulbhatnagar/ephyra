@@ -107,12 +107,14 @@ impl CoverageState {
             self.regrown = true;
             return;
         }
+        let source = source.clone();
         let target_fns = self.targets.as_mut().map(|t| t.grow(&new, from)).unwrap_or_default();
         if let Some(tracker) = self.tracker.as_mut() {
             let added = tracker.grow(&new, &target_fns);
             if let Some(spectrum) = self.spectrum.as_mut() {
                 spectrum.extend(&new, &added);
             }
+            source.0.select(tracker.window().clone());
         }
         self.model = Some(new);
     }
@@ -443,6 +445,7 @@ where
         if self.config.locate.enabled {
             coverage.spectrum = crate::coverage::locate::Spectrum::new(&model, tracker.selected());
         }
+        source.0.select(tracker.window().clone());
         coverage.tracker = Some(tracker);
         coverage.model = Some(model);
         coverage.source = Some(source);

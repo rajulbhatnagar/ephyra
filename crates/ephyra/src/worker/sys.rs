@@ -2,8 +2,8 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-Present Datadog, Inc.
 
 //! The worker's system calls, and the only unsafe code of the module: `waitid` without
-//! reaping, the process-group kill, `poll`, `fcntl`, the `SIGPIPE` disposition and the
-//! `pre_exec` hook that sets the parent-death signal.
+//! reaping, the process-group kill, `poll`, `fcntl`, the `SIGPIPE` disposition, the
+//! `pre_exec` hook that sets the parent-death signal and `access`.
 //!
 //! Every function here is called by the thread that owns the worker's `Child`. That
 //! thread is also the only one that reaps it, so "the child is unreaped" is a fact of
@@ -23,6 +23,17 @@ use std::{
 };
 
 use super::Exit;
+
+/// Whether this process may execute `path`: `access(X_OK)`, as execvp checks.
+#[cfg(feature = "coverage")]
+pub(super) fn executable(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+}
 
 /// How `pid` exited, if it did, **without reaping it**: `waitid(WEXITED | WNOHANG |
 /// WNOWAIT)`. The child stays a zombie, so its pid, which is also its process-group id,
