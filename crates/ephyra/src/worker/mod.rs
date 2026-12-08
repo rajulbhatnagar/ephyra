@@ -932,8 +932,8 @@ impl Worker {
             return;
         };
         let translated = table.translate(ephyra);
-        for note in translated.unknown {
-            self.coverage.note(note);
+        for (class, name) in &translated.unknown {
+            self.coverage.note_once(*class, || crate::coverage::jacoco::unknown_note(*class, name));
         }
         self.coverage.reply(Some(&translated.ephyra));
         if let Some(why) = translated.missing {

@@ -93,6 +93,8 @@ const MAX_NAME: usize = 1024;
 const MAX_SOURCE_NAME: usize = 64;
 /// The most bytes of function names the table holds.
 const MAX_NAME_BYTES: usize = 64 << 20;
+/// The most notes a run's health takes from [`WireCoverage::note_once`].
+const MAX_NOTES: usize = 32;
 /// The most lines one function may span, first to last: the grid shows each.
 const MAX_SPAN: u32 = 1 << 16;
 
@@ -188,6 +190,8 @@ struct State {
     notes: Vec<String>,
     /// Problems that hold for every run (what a translated table left out).
     standing: Vec<String>,
+    /// The keys of the notes [`WireCoverage::note_once`] took this run.
+    noted: std::collections::HashSet<u64>,
     /// The table refused something during this run, and that was noted.
     full_noted: bool,
     /// The next request should go to a fresh worker process.
@@ -217,6 +221,7 @@ impl WireCoverage {
             last_at: None,
             notes: Vec::new(),
             standing: Vec::new(),
+            noted: std::collections::HashSet::new(),
             full_noted: false,
             recycle: false,
         };
@@ -256,12 +261,13 @@ impl WireCoverage {
         self.lock().apply(ephyra);
     }
 
-    /// Note a problem for this run's health, once (at most 32 notes a run).
+    /// Note a problem for this run's health once per `key` (at most `MAX_NOTES` notes a
+    /// run): `note` is made only for a key not seen this run.
     #[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
-    pub(crate) fn note(&self, note: String) {
+    pub(crate) fn note_once(&self, key: u64, note: impl FnOnce() -> String) {
         let mut state = self.lock();
-        if state.notes.len() < 32 && !state.notes.contains(&note) {
-            state.notes.push(note);
+        if state.notes.len() < MAX_NOTES && state.noted.insert(key) {
+            state.notes.push(note());
         }
     }
 
@@ -542,6 +548,7 @@ impl CoverageSource for WireCoverage {
         state.at = None;
         state.last_at = None;
         state.notes.clear();
+        state.noted.clear();
         state.full_noted = false;
         // A worker that reports each line once only has reported, to an earlier run,
         // lines this run may reach again: it starts afresh.

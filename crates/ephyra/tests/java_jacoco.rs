@@ -96,6 +96,19 @@ public class Shade {
 }
 ";
 
+/// A handler whose static initializer fails, and one whose `handle` a package-private
+/// class declares (which the worker cannot call).
+const BROKEN: &str = "\
+package demo;
+public class Broken {
+    static final int X = Integer.parseInt(\"not a number\");
+    public static String handle(String input) { return input; }
+}
+";
+const BASE: &str =
+    "package demo;\nclass Base { public static String handle(String input) { return input; } }\n";
+const INHERITS: &str = "package demo;\npublic class Inherits extends Base {}\n";
+
 /// The input is a JSON string (`\"12\"`) for the classifier, or a number for `Fragile`.
 const HARNESS: &str = "\
 package demo;
@@ -168,6 +181,9 @@ fn setup(dir: &Path, jars: &Jars) {
     std::fs::write(dir.join("src/demo/Fragile.java"), FRAGILE).unwrap();
     std::fs::write(dir.join("src/demo/Harness.java"), HARNESS).unwrap();
     std::fs::write(dir.join("src/demo/Shade.java"), SHADE).unwrap();
+    std::fs::write(dir.join("src/demo/Broken.java"), BROKEN).unwrap();
+    std::fs::write(dir.join("src/demo/Base.java"), BASE).unwrap();
+    std::fs::write(dir.join("src/demo/Inherits.java"), INHERITS).unwrap();
     std::fs::write(dir.join("src/.env"), "SECRET=1\n").unwrap();
     javac(
         &[
@@ -177,6 +193,9 @@ fn setup(dir: &Path, jars: &Jars) {
             "src/demo/Fragile.java",
             "src/demo/Harness.java",
             "src/demo/Shade.java",
+            "src/demo/Broken.java",
+            "src/demo/Base.java",
+            "src/demo/Inherits.java",
         ],
         dir,
     );
@@ -345,6 +364,7 @@ fn a_wrong_setup_fails_the_spawn() {
     let cases = [
         ("demo.Missing", "classes", "the handler demo.Missing"),
         ("demo.Target", "classes", "the handler demo.Target"),
+        ("demo.Inherits", "classes", "the handler demo.Inherits must be a public class"),
         ("demo.Harness", "nowhere", "the classpath entry nowhere is not a directory or a file"),
     ];
     for (handler, classes, why) in cases {
@@ -353,4 +373,24 @@ fn a_wrong_setup_fails_the_spawn() {
         assert!(text.contains("MapGen"), "{text}");
         assert!(failure.stderr.text.contains(why), "{why}: {text}");
     }
+}
+
+/// A handler whose static initializer fails answers every request with that failure,
+/// the same each time, from the same worker: no crash, no restart.
+#[test]
+fn a_failing_static_initializer_is_every_request_s_exception() {
+    let Some(jars) = ready() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    setup(dir, &jars);
+    let mut worker =
+        Worker::spawn(java(&jars, "demo.Broken", "classes").cwd(dir)).unwrap_or_else(|f| f.fail());
+    let outputs: Vec<Value> =
+        (0..3).map(|i| worker.call(&i).unwrap_or_else(|f| f.fail())).collect();
+    assert_eq!(outputs[0]["exception"], "java.lang.NumberFormatException", "{outputs:?}");
+    assert!(outputs.iter().all(|o| *o == outputs[0]), "{outputs:?}");
+    assert_eq!(worker.stats().spawns, 1, "{:?}", worker.warnings());
+    assert!(worker.warnings().is_empty(), "{:?}", worker.warnings());
 }

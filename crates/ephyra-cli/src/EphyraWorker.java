@@ -17,18 +17,28 @@ public class EphyraWorker {
         Object agent = Class.forName("org.jacoco.agent.rt.RT").getMethod("getAgent").invoke(null);
         Method dump = api.getMethod("getExecutionData", boolean.class);
         String version = q((String) api.getMethod("getVersion").invoke(agent));
-        // Loaded, not initialized: its static initializer runs in the first request (MapGen checked it).
+        // Loaded, not initialized: its static initializer runs in the first request. MapGen
+        // checked its signature; a failing initializer is every request's exception.
         Method handle = Class.forName(args[0], false, EphyraWorker.class.getClassLoader()).getMethod("handle", String.class);
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         dump.invoke(agent, true); // what ran before the first request is no request's
+        Throwable broken = null; // the handler's failed initialization
         for (String line; (line = in.readLine()) != null; ) {
             // ephyra writes {"id":N,"seed":S,"deadline_ms":D,"input":...}, in that order.
             String id = line.substring(6, line.indexOf(',')), output, trace = "";
             String input = line.substring(line.indexOf(",\"input\":") + 9, line.length() - 1);
-            try {
-                output = String.valueOf(handle.invoke(null, input)).replace('\n', ' ').replace('\r', ' ');
-            } catch (InvocationTargetException | ExceptionInInitializerError e) {
-                Throwable t = e.getCause() == null ? e : e.getCause();
+            Throwable t = broken;
+            output = null;
+            if (t == null) {
+                try {
+                    output = String.valueOf(handle.invoke(null, input)).replace('\n', ' ').replace('\r', ' ');
+                } catch (InvocationTargetException e) {
+                    t = e.getCause();
+                } catch (LinkageError e) { // its static initializer, or a class it needs, failed
+                    t = broken = e.getCause() == null ? e : e.getCause();
+                }
+            }
+            if (t != null) {
                 for (int i = 0; i < 16 && t.getCause() != null; i++) t = t.getCause(); // the root cause
                 String m = String.valueOf(t.getMessage());
                 output = "{\"exception\":" + q(t.getClass().getName()) + ",\"message\":" + q(m.substring(0, Math.min(m.length(), 4096))) + "}";

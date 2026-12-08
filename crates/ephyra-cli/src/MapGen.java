@@ -6,6 +6,8 @@
 // core and ASM on the classpath, the same JaCoCo version as the agent.
 import java.io.*;
 import java.lang.reflect.*;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.util.*;
@@ -25,46 +27,51 @@ public class MapGen {
         for (int i = 3; i < args.length; i++)
             if (!Files.isDirectory(Paths.get(args[i])) && !Files.isRegularFile(Paths.get(args[i])))
                 fail("the classpath entry " + args[i] + " is not a directory or a file");
-        handler(args[0]);
+        handler(args[0], Arrays.copyOfRange(args, 3, args.length));
         WildcardMatcher includes = new WildcardMatcher(args[1]), excludes = new WildcardMatcher(args[2]);
         StringBuilder classes = new StringBuilder(), skipped = new StringBuilder();
         for (int i = 3; i < args.length; i++) {
             Path root = Paths.get(args[i]);
-            Map<String, byte[]> found = new TreeMap<>();
-            if (Files.isDirectory(root)) {
+            ZipFile zip = Files.isDirectory(root) ? null : new ZipFile(root.toFile());
+            TreeMap<String, Object> found = new TreeMap<>(); // name -> its path or zip entry
+            if (zip == null) {
                 try (var walk = Files.walk(root)) {
                     for (Path p : (Iterable<Path>) walk::iterator) {
                         String rel = root.relativize(p).toString().replace(File.separatorChar, '/');
-                        if (covered(rel, includes, excludes)) found.put(rel, Files.readAllBytes(p));
+                        if (covered(rel, includes, excludes)) found.put(rel, p);
                     }
                 }
-            } else if (Files.isRegularFile(root)) {
-                try (ZipFile zip = new ZipFile(root.toFile())) {
-                    for (var e : Collections.list(zip.entries()))
-                        if (!e.getName().startsWith("META-INF/") && covered(e.getName(), includes, excludes))
-                            found.put(e.getName(), zip.getInputStream(e).readAllBytes());
-                }
+            } else {
+                for (var e : Collections.list(zip.entries()))
+                    if (!e.getName().startsWith("META-INF/") && covered(e.getName(), includes, excludes)) found.put(e.getName(), e);
             }
             for (var c : found.entrySet()) {
-                try {
-                    map(c.getValue(), c.getKey(), classes);
-                } catch (Exception e) { // what the agent cannot instrument either
+                try { // what cannot be read or instrumented is skipped, as the agent skips it
+                    Object at = c.getValue();
+                    byte[] bytes = at instanceof Path ? Files.readAllBytes((Path) at) : zip.getInputStream((java.util.zip.ZipEntry) at).readAllBytes();
+                    map(bytes, c.getKey(), classes);
+                } catch (Exception | StackOverflowError | LinkageError e) {
                     skipped.append(skipped.length() > 0 ? "," : "").append('[').append(q(c.getKey())).append(',').append(q(String.valueOf(e))).append(']');
                 }
             }
+            if (zip != null) zip.close();
         }
         String id = line.substring(6, line.indexOf(','));
         out.print("{\"id\":" + id + ",\"output\":{\"jacoco\":" + q(JaCoCo.VERSION) + ",\"classes\":[" + classes + "],\"skipped\":[" + skipped + "]}}\n");
         out.flush();
     }
 
-    // The handler EphyraWorker calls must be there: a public class with a public static String handle(String).
-    static void handler(String name) {
+    // The handler EphyraWorker calls must be there, on the worker's classpath (not MapGen's
+    // tools): a public class with public static String handle(String), declared by a public
+    // class. Its static initializer is not run here.
+    static void handler(String name, String[] classpath) {
         try {
-            Class<?> c = Class.forName(name, false, MapGen.class.getClassLoader());
+            URL[] urls = new URL[classpath.length];
+            for (int i = 0; i < classpath.length; i++) urls[i] = Paths.get(classpath[i]).toUri().toURL();
+            Class<?> c = Class.forName(name, false, new URLClassLoader(urls, ClassLoader.getPlatformClassLoader()));
             Method m = c.getMethod("handle", String.class);
-            if (Modifier.isPublic(c.getModifiers()) && Modifier.isStatic(m.getModifiers()) && m.getReturnType() == String.class) return;
-        } catch (ClassNotFoundException | NoSuchMethodException | LinkageError e) {
+            if (Modifier.isPublic(c.getModifiers()) && Modifier.isPublic(m.getDeclaringClass().getModifiers()) && Modifier.isStatic(m.getModifiers()) && m.getReturnType() == String.class) return;
+        } catch (ClassNotFoundException | NoSuchMethodException | LinkageError | java.net.MalformedURLException e) {
             fail("the handler " + name + ": " + e);
         }
         fail("the handler " + name + " must be a public class with public static String handle(String)");

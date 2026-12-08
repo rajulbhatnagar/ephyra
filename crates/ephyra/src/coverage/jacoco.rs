@@ -59,8 +59,6 @@ const MAX_PATH: usize = 4096;
 const MAX_SPAN: u32 = 1 << 16;
 /// The most stack frames of a failure looked at for its location.
 const MAX_FRAMES: usize = 256;
-/// The most classes outside the table one reply notes.
-const MAX_UNKNOWN: usize = 8;
 
 /// One class's probes in an execution data stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,8 +153,8 @@ impl<'a> Input<'a> {
     }
 }
 
-/// Decode modified UTF-8 (Java's `readUTF`): UTF-8 of UTF-16 units, with NUL as two
-/// bytes; an unpaired surrogate becomes U+FFFD.
+/// Decode modified UTF-8 (Java's `readUTF`): UTF-8 of UTF-16 units; NUL is written as two
+/// bytes, but one is read too, as `readUTF` does; an unpaired surrogate becomes U+FFFD.
 fn mutf8(bytes: &[u8]) -> Option<String> {
     let mut units = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -346,8 +344,19 @@ pub(crate) struct Translated {
     pub(crate) ephyra: Value,
     /// Why the request's coverage is missing, if it is.
     pub(crate) missing: Option<String>,
-    /// Classes that ran but are not in the table, for the run's health.
-    pub(crate) unknown: Vec<String>,
+    /// Classes that ran but are not in the table, as (id, VM name), for the run's health
+    /// ([`unknown_note`]).
+    pub(crate) unknown: Vec<(u64, String)>,
+}
+
+/// The health note for a class that ran but is not in the table.
+pub(crate) fn unknown_note(id: u64, name: &str) -> String {
+    format!(
+        "class {} (id {id:016x}) ran under the agent, but the probe table does not have it: \
+         its class file is not on the classpath MapGen read, or differs from the one there; \
+         its coverage is not tracked",
+        super::wire::clean(name, 256)
+    )
 }
 
 fn field<'a>(class: &'a Value, key: &str) -> Result<&'a Value, String> {
@@ -525,7 +534,8 @@ impl ProbeTable {
                         .map_err(|_| format!("class {shown}: too large"))?,
                 );
             }
-            // The JVM loads the first of two classes of one name on the classpath.
+            // Of two classes of one name, the first MapGen wrote (the JVM loads the first on
+            // the classpath, unless MapGen skipped it).
             table.by_name.entry(name.to_string()).or_insert(id);
             table.classes.insert(
                 id,
@@ -608,7 +618,7 @@ impl ProbeTable {
     fn hits(
         &self,
         ephyra: Option<&Value>,
-        unknown: &mut Vec<String>,
+        unknown: &mut Vec<(u64, String)>,
     ) -> Result<BTreeSet<u32>, String> {
         let ephyra =
             ephyra.ok_or("the reply has no `ephyra` key with the agent's execution data")?;
@@ -656,16 +666,7 @@ impl ProbeTable {
         for id in order {
             let class = &merged[&id];
             let Some(known) = self.classes.get(&class.id) else {
-                if unknown.len() >= MAX_UNKNOWN {
-                    continue;
-                }
-                unknown.push(format!(
-                    "class {} (id {:016x}) ran under the agent, but the probe table does not \
-                     have it: its class file is not on the classpath MapGen read, or differs \
-                     from the one there; its coverage is not tracked",
-                    super::wire::clean(&class.name, 256),
-                    class.id
-                ));
+                unknown.push((class.id, class.name.clone()));
                 continue;
             };
             if known.name != class.name {
@@ -832,6 +833,10 @@ mod tests {
         let mut long = ok.clone();
         long.extend([BLOCK_CLASS, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0x80, 0x80, 0x80, 0x80, 0x80, 0]);
         assert!(parse_exec(&long).unwrap_err().0.contains("past 5 bytes"));
+        // A NUL written as one byte reads, as `readUTF` reads it.
+        let mut nul = ok.clone();
+        nul.extend([BLOCK_CLASS, 0, 0, 0, 0, 0, 0, 0, 1, 0, 3, b'a', 0, b'b', 0]);
+        assert_eq!(parse_exec(&nul).unwrap()[0].name, "a\u{0}b");
         // Appended dumps: a second header is fine.
         let mut twice = write_exec(&["a"], &[ExecClass::new(1, "A", &[true])]);
         twice.extend(write_exec(&["b"], &[ExecClass::new(1, "A", &[false])]));
@@ -929,7 +934,7 @@ mod tests {
         assert_eq!(out.ephyra, json!({"cov": {"h": [[3, 1], [4, 1]]}}));
         // A class the table lacks is noted, not fatal; a wrong name or probe count is.
         let out = reply(&table, &[ExecClass::new(5, "Other", &[true])]);
-        assert_eq!((out.missing, out.unknown.len()), (None, 1));
+        assert_eq!((out.missing, out.unknown), (None, vec![(5, "Other".to_string())]));
         let out = reply(&table, &[ExecClass::new(0x3c3d_764b_1423_56bc, "Tarjet", &probes)]);
         assert!(out.missing.unwrap().contains("Target in the probe table but Tarjet"));
         let out = reply(&table, &[ExecClass::new(0x3c3d_764b_1423_56bc, "Target", &[true])]);
@@ -1002,7 +1007,7 @@ mod tests {
         assert!(out.missing.unwrap().contains("both Target and Other"));
         let many: Vec<ExecClass> = (0..100).map(|i| ExecClass::new(i, "X", &[true])).collect();
         let out = reply(&table, &many);
-        assert_eq!((out.missing, out.unknown.len()), (None, MAX_UNKNOWN));
+        assert_eq!((out.missing, out.unknown.len()), (None, 100));
     }
 
     #[test]

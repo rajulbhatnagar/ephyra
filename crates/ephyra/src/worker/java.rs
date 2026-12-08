@@ -101,8 +101,11 @@ pub(super) fn jvm_env(
 ///   (a debugger's `-agentlib:jdwp`, say) are the caller's, and not checked.
 /// - **The table** is built by `MapGen` at each [`Worker::spawn`], with one Analyzer
 ///   pass per probe: seconds for a few hundred classes, more for large ones; narrow the
-///   includes, or raise [`table_timeout`](Self::table_timeout). `MapGen` also checks the
-///   handler, so a missing or wrong one fails the spawn, not the first input.
+///   includes, or raise [`table_timeout`](Self::table_timeout) (the spec's own timeouts
+///   do not apply to it). `MapGen` also checks the handler's class and signature on the
+///   worker's classpath, so a missing or wrong one fails the spawn, not the first input;
+///   it does not run its static initializer, and a failing one is the exception of every
+///   request.
 /// - **The class files** `MapGen` reads (the classpath's, matching the includes) must
 ///   be the ones the agent instruments, since a class is known by the CRC64 of its class
 ///   file, and `MapGen` must run with the agent's JaCoCo version. A class that ran but
@@ -260,9 +263,10 @@ impl WorkerSpec {
             java.includes
         ));
         let classpath = Java::joined(&java.classpath.iter().collect::<Vec<_>>());
+        // Before the caller's options, which may override it.
         let mut spec = WorkerSpec::new(&java.program)
-            .args(java.jvm_args.iter().cloned())
             .args(["-XX:-OmitStackTraceInFastThrow"])
+            .args(java.jvm_args.iter().cloned())
             .args([agent, "-cp".into(), classpath, "EphyraWorker".into(), (&java.handler).into()])
             .max_message(16 << 20);
         spec.java = Some(Arc::new(java));
