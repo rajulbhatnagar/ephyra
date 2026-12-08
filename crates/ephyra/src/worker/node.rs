@@ -268,8 +268,8 @@ pub(super) fn prepare(
         // Once loaded, the functions the module defined go in the table; before a
         // later request, a round trip shows the worker is free (work an earlier input
         // left running would hold it up here, which is no failure of this request).
-        // What ran since the last request the relay drops itself, in the turn it
-        // calls the function.
+        // What ran since the last request the relay takes itself, in the turn it
+        // calls the function, and sends with the next take, its counts zeroed.
         let step = if fresh {
             cover::take(live, deadline, false).map(|_| ())
         } else {
@@ -866,6 +866,44 @@ module.exports = (input) => {
                 std::thread::sleep(std::time::Duration::from_micros(300 * (i % 7)));
                 assert_eq!(run("plain"), [6, 9], "call {i}");
             }
+        }
+
+        /// What runs as the output is turned into JSON (a `toJSON`) is the request's.
+        #[test]
+        fn to_json_is_the_requests() {
+            use crate::coverage::{
+                CaseCoverage,
+                CoverageSource,
+            };
+            if !node_ready() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("r.js"),
+                "class R {\n  constructor(x) {\n    this.x = x;\n  }\n  toJSON() {\n    if \
+                 (this.x > 1) {\n      return 'big';\n    }\n    return 'small';\n  }\n}\n\
+                 module.exports = (x) => {\n  return new R(x);\n};\n",
+            )
+            .unwrap();
+            let spec = crate::worker::WorkerSpec::node("r.js").cwd(dir.path()).state_dir(None);
+            let mut worker = crate::worker::Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+            let source = std::sync::Arc::clone(&worker.coverage);
+            let mut run = |input: u32| {
+                source.begin_case();
+                let _: String = worker.call(&input).unwrap_or_else(|f| f.fail());
+                match source.end_case() {
+                    CaseCoverage::Hits(delta) => {
+                        lines_hit(&source.model(), &delta)
+                            .into_iter()
+                            .map(|(_, l)| l)
+                            .collect::<Vec<_>>()
+                    },
+                    CaseCoverage::Missing(why) => panic!("missing coverage for {input}: {why}"),
+                }
+            };
+            assert_eq!(run(1), [2, 3, 5, 6, 9, 13]);
+            assert_eq!(run(2), [2, 3, 5, 6, 7, 13]);
         }
 
         /// A script a timer loads between requests puts all its functions in the table,
