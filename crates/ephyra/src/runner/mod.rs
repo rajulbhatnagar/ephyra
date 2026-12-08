@@ -357,6 +357,9 @@ where
             #[cfg(feature = "coverage-model")]
             lease: None,
         };
+        for observer in &run.config.observers {
+            observer.0.start_run();
+        }
         #[cfg(feature = "coverage-model")]
         {
             run.lease = run.enable_coverage();
@@ -430,6 +433,14 @@ where
         self.summarize();
         #[cfg(feature = "coverage-model")]
         self.finish_coverage();
+        self.report.worker =
+            self.config.observers.iter().filter_map(|o| o.0.worker()).reduce(|a, b| {
+                crate::report::WorkerSummary {
+                    spawns: a.spawns + b.spawns,
+                    crashes: a.crashes + b.crashes,
+                    timeouts: a.timeouts + b.timeouts,
+                }
+            });
         health::assess(&mut self.report);
         #[cfg(feature = "json")]
         if let Some(path) = &self.config.report.json_path {

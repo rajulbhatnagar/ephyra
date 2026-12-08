@@ -128,6 +128,10 @@ button:hover { border-color: var(--accent); }
   });
 
   function esc(s) { return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+  // Whether a line ran: an input executed it, or a call outside the inputs did
+  // (a fourth element of 1; such a line counts as reached, by no input).
+  function ran(l) { return l[1] > 0 || l[3] === 1; }
+  function entered(fn) { return fn.inputs > 0 || fn.lines.some(ran); }
   function pct(a, b) { return b ? Math.round(100 * a / b) + "%" : "0%"; }
   function display(path) { return files[path].display; }
   function token(name) { return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
@@ -137,6 +141,8 @@ button:hover { border-color: var(--accent); }
     "<span><b>" + data.tests + "</b> tests</span><span><b>" + data.inputs + "</b> inputs observed</span>" +
     "<span>filter <b>" + esc(data.filter) + "</b></span><span>seed <b>" + data.seed + "</b></span>" +
     "<span><b>" + data.functions_reached + "</b> of <b>" + functions.length + "</b> functions reached</span>" +
+    (data.source ? "<span>source <b>" + esc(data.source) + "</b>" + (data.has_counts === false ? ", no counts" : "") +
+      (data.novelty_only ? ", novelty only: input counts are first reaches" : "") + "</span>" : "") +
     "<span>" + esc(data.generated) + "</span>";
 
   // ---- hierarchy ----------------------------------------------------------
@@ -228,7 +234,7 @@ button:hover { border-color: var(--accent); }
     var t = 0, h = 0, f = 0, r = 0, inp = 0, s = Infinity;
     if (node.fn !== null) {
       var fn = functions[node.fn];
-      t = fn.lines.length; h = fn.lines.filter(function (l) { return l[1] > 0; }).length; f = 1; r = fn.inputs > 0 ? 1 : 0; inp = fn.inputs; s = fn.start;
+      t = fn.lines.length; h = fn.lines.filter(ran).length; f = 1; r = entered(fn) ? 1 : 0; inp = fn.inputs; s = fn.start;
     }
     node.order.forEach(function (k) {
       var c = node.children[k];
@@ -399,7 +405,8 @@ button:hover { border-color: var(--accent); }
   }
   // A line's colour: red when no input executed it, else yellow to green by
   // the share of all observed inputs that did.
-  function lineHeat(l) { return l[1] > 0 ? heat(0.4 + 0.6 * Math.sqrt(l[1] / Math.max(1, data.inputs))) : heat(0); }
+  function lineHeat(l) { return l[1] > 0 ? heat(0.4 + 0.6 * Math.sqrt(l[1] / Math.max(1, data.inputs))) : ran(l) ? heat(0.4) : heat(0); }
+  function lineTitle(l) { return "line " + l[0] + ": " + (l[3] === 1 ? "run only outside the inputs" : l[1] + " inputs, " + l[2] + " executions"); }
   function targetsOn(fileIdx, line) {
     return data.targets.some(function (t) { return t.file_index === fileIdx && t.begin_line <= line && line <= t.end_line; });
   }
@@ -424,12 +431,12 @@ button:hover { border-color: var(--accent); }
     var gh = 6, sh = Math.max(14, Math.min(28, (H - others * gh) / Math.max(1, instrumented)));
     for (var line = first; line <= last; line++) {
       var l = counts[line], text = file.source ? (file.source[line - 1] || "") : "";
-      var cls = "strip" + (l ? (l[1] > 0 ? " line hit" : " line miss") : " plain");
+      var cls = "strip" + (l ? (ran(l) ? " line hit" : " line miss") : " plain");
       if (selStart !== null && line >= Math.min(selStart, selEnd) && line <= Math.max(selStart, selEnd)) cls += " sel";
       if (targetsOn(fn.file, line)) cls += " target";
       var hh = l ? sh : gh;
       html += '<div class="' + cls + '" style="top:' + Math.round(y) + 'px;height:' + Math.round(hh) + 'px' + (l ? ';background:' + lineColor(l) : "") + '"' +
-        (l ? ' data-line="' + line + '" title="' + esc("line " + line + ": " + l[1] + " inputs, " + l[2] + " executions") + '"' : "") + '>' +
+        (l ? ' data-line="' + line + '" title="' + esc(lineTitle(l)) + '"' : "") + '>' +
         (l ? '<span class="n">' + line + '</span><span class="c">' + l[1] + '</span><code>' + esc(text) + "</code>" : "") + "</div>";
       y += hh;
     }
@@ -442,7 +449,7 @@ button:hover { border-color: var(--accent); }
     if (node.fn !== null) {
       var fn = functions[node.fn];
       out.unshift({ id: node.id, body: true, key: node.key, label: "body of " + node.label, fn: node.fn, order: [], children: {},
-        total: fn.lines.length, hit: fn.lines.filter(function (l) { return l[1] > 0; }).length, fns: 1, reached: fn.inputs > 0 ? 1 : 0, inputs: fn.inputs });
+        total: fn.lines.length, hit: fn.lines.filter(ran).length, fns: 1, reached: entered(fn) ? 1 : 0, inputs: fn.inputs });
     }
     return out;
   }
@@ -546,12 +553,12 @@ button:hover { border-color: var(--accent); }
     for (var line = first; line <= last; line++) {
       var l = counts[line];
       var text = file.source ? (file.source[line - 1] || "") : "";
-      var cls = l ? (l[1] > 0 ? "hit" : "miss") : "plain";
+      var cls = l ? (ran(l) ? "hit" : "miss") : "plain";
       if (selStart !== null && line >= Math.min(selStart, selEnd) && line <= Math.max(selStart, selEnd)) cls += " sel";
       if (targetsOn(fn.file, line)) cls += " target";
-      var style = l && l[1] > 0 ? ' style="background:rgba(' + lineHeat(l) + ',.28)"' : "";
+      var style = l && ran(l) ? ' style="background:rgba(' + lineHeat(l) + ',.28)"' : "";
       out += '<tr class="' + cls + '" data-line="' + line + '"><td class="n">' + line + '</td>' +
-        '<td class="c">' + (l ? l[1] : "") + '</td><td class="c">' + (l ? l[2] : "") + '</td>' +
+        '<td class="c"' + (l && l[3] === 1 ? ' title="run only outside the inputs"' : "") + '>' + (l ? (l[3] === 1 ? "–" : l[1]) : "") + '</td><td class="c">' + (l && data.has_counts !== false ? l[2] : "") + '</td>' +
         '<td class="code"' + style + '>' + esc(text) + "</td></tr>";
     }
     out += "</tbody></table>";
@@ -575,7 +582,7 @@ button:hover { border-color: var(--accent); }
     var file = files[fn.file];
     var lo = Math.min(a, b), hi = Math.max(a, b);
     var lines = fn.lines.filter(function (l) { return l[0] >= lo && l[0] <= hi; });
-    var hit = lines.filter(function (l) { return l[1] > 0; }).length;
+    var hit = lines.filter(ran).length;
     var text = "Coverage target for property `" + data.property + "` (seed " + data.seed + "):\n" +
       "  " + file.display + ":" + lo + (hi !== lo ? "-" + hi : "") + " in `" + fn.name + "`\n" +
       "  the function was entered by " + fn.inputs + " of " + data.inputs + " inputs; " + hit + " of " + lines.length + " selected lines were ever executed.\n";
@@ -648,7 +655,7 @@ button:hover { border-color: var(--accent); }
   // ---- start --------------------------------------------------------------
   if (!restore()) {
     root = build(grouping); zoom = root;
-    var firstMissed = functions.findIndex(function (f) { return f.inputs > 0 && f.lines.some(function (l) { return l[1] === 0; }); });
+    var firstMissed = functions.findIndex(function (f) { return entered(f) && f.lines.some(function (l) { return !ran(l); }); });
     if (firstMissed >= 0) selected = firstMissed; else if (functions.length) selected = 0;
     if (selected !== null) openTo(selected);
   }

@@ -8,11 +8,17 @@
 //! [`Model`] and the [`Delta`] of each input, and nothing else, so they
 //! work the same whatever produced the model. The in-process reader under
 //! the `coverage` feature builds one from the running binary's profile
-//! data and coverage mapping.
+//! data and coverage mapping; a [`LineTable`] builds one of source lines,
+//! one counter per line, for a [`CoverageSource`](super::CoverageSource)
+//! outside the process.
 
 use std::{
-    collections::BTreeMap,
+    collections::{
+        BTreeMap,
+        HashMap,
+    },
     ops::Range,
+    sync::Arc,
 };
 
 /// Counters that increased between two snapshots, as `(index, increment)`.
@@ -22,6 +28,21 @@ pub struct Delta {
 }
 
 impl Delta {
+    /// A delta from `(index, increment)` pairs in any order: increments of
+    /// the same index are added (saturating), and zero increments dropped.
+    pub fn new(hits: impl IntoIterator<Item = (usize, u64)>) -> Delta {
+        let mut hits: Vec<(usize, u64)> = hits.into_iter().filter(|&(_, n)| n > 0).collect();
+        hits.sort_unstable_by_key(|&(i, _)| i);
+        hits.dedup_by(|later, kept| {
+            let same = later.0 == kept.0;
+            if same {
+                kept.1 = kept.1.saturating_add(later.1);
+            }
+            same
+        });
+        Delta { hits }
+    }
+
     /// A delta from `(index, increment)` pairs sorted by index, each index
     /// once and each increment nonzero.
     #[cfg_attr(not(feature = "coverage"), allow(dead_code))]
@@ -242,7 +263,7 @@ impl MappedFunction {
 
 /// Which source regions the model's functions stand for: the file names
 /// and, per function, its regions when they are known.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct SourceMap {
     /// Every file name a region refers to.
     files: Vec<String>,
@@ -271,9 +292,11 @@ impl SourceMap {
 }
 
 /// The coverage model: every instrumented function with its counters and,
-/// when the source mapping is known, its regions.
-#[derive(Debug, Default)]
-pub(crate) struct Model {
+/// when the source mapping is known, its regions. What a run's tracker,
+/// targets, fault localization and grid read; opaque, built by the
+/// in-process reader or by a [`LineTable`].
+#[derive(Clone, Debug, Default)]
+pub struct Model {
     functions: Vec<Function>,
     map: Option<SourceMap>,
 }
@@ -294,8 +317,8 @@ impl Model {
         Model { functions, map }
     }
 
-    /// The instrumented functions.
-    pub(crate) fn functions(&self) -> &[Function] {
+    /// The instrumented functions, in counter order.
+    pub fn functions(&self) -> &[Function] {
         &self.functions
     }
 
@@ -310,6 +333,100 @@ impl Model {
     pub(crate) fn mapped(&self, index: usize) -> Option<&MappedFunction> {
         let map = self.map.as_ref()?;
         map.of.get(index).copied().flatten().map(|b| &map.bodies[b])
+    }
+}
+
+/// A model of source lines that grows: each function added gets one
+/// counter per line, after every counter added before, so a model taken
+/// earlier is a prefix of a later one. What a coverage source outside the
+/// process (a worker that reports the lines it ran) builds its model with.
+///
+/// ```
+/// use ephyra::coverage::LineTable;
+///
+/// let mut table = LineTable::new();
+/// let parse = table.add("/src/parse.py", "parse::parse", &[3, 4, 7]);
+/// assert_eq!(parse, 0..3);
+/// let model = table.model();
+/// assert_eq!(model.functions()[0].name, "parse::parse");
+/// assert_eq!(table.add("/src/parse.py", "parse::helper", &[10]), 3..4);
+/// // The model taken before is unchanged; a new one has both functions.
+/// assert_eq!((model.functions().len(), table.model().functions().len()), (1, 2));
+/// ```
+#[derive(Clone, Debug)]
+pub struct LineTable {
+    model: Arc<Model>,
+    counters: usize,
+    file_ids: HashMap<String, usize>,
+}
+
+impl Default for LineTable {
+    fn default() -> Self {
+        LineTable::new()
+    }
+}
+
+impl LineTable {
+    /// An empty table, with a source map (so lines, targets and the grid
+    /// work as functions are added).
+    pub fn new() -> Self {
+        let model = Model { functions: Vec::new(), map: Some(SourceMap::default()) };
+        LineTable { model: Arc::new(model), counters: 0, file_ids: HashMap::new() }
+    }
+
+    /// Add the function `name` of `file` with `lines`, one counter each, in
+    /// the order given; returns its counters.
+    pub fn add(&mut self, file: &str, name: &str, lines: &[u32]) -> Range<usize> {
+        let next_file = self.file_ids.len();
+        let file_id = *self.file_ids.entry(file.to_string()).or_insert(next_file);
+        let counters = self.counters..self.counters + lines.len();
+        self.counters = counters.end;
+        let model = Arc::make_mut(&mut self.model);
+        let map = model.map.get_or_insert_with(SourceMap::default);
+        if file_id == map.files.len() {
+            map.files.push(file.to_string());
+        }
+        let regions = lines
+            .iter()
+            .enumerate()
+            .map(|(i, &line)| {
+                Region {
+                    kind: Kind::Code,
+                    file: file_id,
+                    start_line: line,
+                    start_col: 1,
+                    end_line: line,
+                    end_col: u32::MAX,
+                    counter: Counter::Ref(i as u32),
+                    false_counter: Counter::Zero,
+                }
+            })
+            .collect();
+        map.of.push(Some(map.bodies.len()));
+        map.bodies.push(MappedFunction { expressions: Vec::new(), regions });
+        model.functions.push(Function::named(name, counters.clone()));
+        counters
+    }
+
+    /// Counters (lines) in the table.
+    pub fn counters(&self) -> usize {
+        self.counters
+    }
+
+    /// Distinct files in the table.
+    pub fn files(&self) -> usize {
+        self.file_ids.len()
+    }
+
+    /// Functions in the table.
+    pub fn functions(&self) -> usize {
+        self.model.functions.len()
+    }
+
+    /// The model of everything added so far. Taking it is cheap; the next
+    /// [`add`](Self::add) after it copies the table once.
+    pub fn model(&self) -> Arc<Model> {
+        Arc::clone(&self.model)
     }
 }
 
