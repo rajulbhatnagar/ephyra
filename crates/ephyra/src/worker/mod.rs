@@ -422,7 +422,8 @@ impl WorkerSpec {
     /// futex) is never seen idle: the first two processes are each waited for up to
     /// the startup timeout (at least 2 s, at most 10 minutes), then no process is
     /// waited for, with a warning. A process is waited for to write its profile up to
-    /// the startup timeout (at most 60 s), or 1 s once two in a row wrote none.
+    /// the startup timeout (at most 60 s); once two in a row wrote none, 1 s only for
+    /// a process not yet running `binary` itself (a wrapper).
     #[cfg(feature = "coverage")]
     pub fn llvm_coverage(mut self, binary: impl Into<PathBuf>) -> Self {
         self.llvm_binary = Some(binary.into());

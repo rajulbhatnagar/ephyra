@@ -376,12 +376,15 @@ impl LlvmChild {
         }
         let (pid, mut start_time) = (p.pid, p.start_time);
         let path = self.path_of(pid);
-        // Once processes in a row wrote no profile, later ones are waited for
-        // briefly only.
-        let limit =
-            if state.unprofiled < MAX_UNIDLE { self.startup.min(MAX_STARTUP) } else { IDLE_WAIT };
         // `None` when not waiting.
-        let deadline = wait.then(|| Instant::now() + limit);
+        let deadline = wait.then(|| Instant::now() + self.startup.min(MAX_STARTUP));
+        // Once processes in a row wrote no profile, a later one is waited for
+        // briefly only, unless it runs the binary itself: its runtime writes the
+        // profile before `main`.
+        let brief = (state.unprofiled >= MAX_UNIDLE).then(|| Instant::now() + IDLE_WAIT);
+        let binary = file_id(&self.binary);
+        let runs_binary =
+            || binary.is_some() && file_id(Path::new(&format!("/proc/{pid}/exe"))) == binary;
         // A process seen waiting for its first request with no profile yet
         // is looked at once more, then writes none.
         let mut seen_waiting = false;
@@ -389,7 +392,10 @@ impl LlvmChild {
             match read_profile(&path) {
                 Ok(read) => break Ok(read),
                 Err(Unread::Incomplete(why)) if deadline.is_some() => {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                    let now = Instant::now();
+                    if deadline.is_some_and(|d| now >= d)
+                        || brief.is_some_and(|b| now >= b && !runs_binary())
+                    {
                         break Err(Unread::Incomplete(why));
                     }
                     match activity(pid, &mut start_time) {
@@ -432,7 +438,8 @@ impl LlvmChild {
                 if state.unprofiled == MAX_UNIDLE {
                     state.unprofiled_note = Some(format!(
                         "{MAX_UNIDLE} worker processes in a row wrote no profile while they \
-                         were waited for: later ones are waited for {} ms only",
+                         were waited for: later ones not running the binary itself are \
+                         waited for {} ms only",
                         IDLE_WAIT.as_millis()
                     ));
                 }
@@ -783,6 +790,11 @@ fn alive(pid: u32, start_time: &mut Option<u64>) -> bool {
         },
         (Some(_), None) => true,
     }
+}
+
+/// The device and inode of the file at `path`, following links.
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// The state and the start time in the bytes of a `/proc/<pid>/stat`.
@@ -1432,12 +1444,12 @@ mod tests {
             let source =
                 LlvmChild::new(dir.path().join("no-such-binary"), Duration::from_secs(60)).unwrap();
             assert!(source.dir.is_absolute());
+            source.starting();
             let mut process = std::process::Command::new(program)
                 .stdin(std::process::Stdio::piped())
                 .process_group(0)
                 .spawn()
                 .unwrap();
-            source.starting();
             source.started(process.id());
             source.start_run();
             std::thread::sleep(Duration::from_millis(100));
@@ -1455,7 +1467,8 @@ mod tests {
     }
 
     /// Processes that write no profile are waited for, each up to the startup
-    /// timeout, until two in a row did not; later ones briefly only. No wait is
+    /// timeout, until two in a row did not; later ones briefly only, unless they
+    /// run the instrumented binary itself. No wait is
     /// longer than [`MAX_STARTUP`] for a profile, whatever the startup timeout, and
     /// once processes write one again they are waited for as before.
     #[test]
@@ -1469,13 +1482,13 @@ mod tests {
         let mut waits = Vec::new();
         for _ in 0..3 {
             // Busy, and never a profile: it is not the instrumented binary.
+            source.starting();
             let mut process = std::process::Command::new("sleep")
                 .arg("30")
                 .stdin(std::process::Stdio::piped())
                 .process_group(0)
                 .spawn()
                 .unwrap();
-            source.starting();
             source.started(process.id());
             let started = Instant::now();
             source.begin_case();
@@ -1503,6 +1516,7 @@ mod tests {
                 sleep.arg("30");
                 sleep
             };
+            source.starting();
             let mut process = command
                 .env("LLVM_PROFILE_FILE", source.profile_pattern())
                 .stdin(std::process::Stdio::piped())
@@ -1510,7 +1524,6 @@ mod tests {
                 .process_group(0)
                 .spawn()
                 .unwrap();
-            source.starting();
             source.started(process.id());
             source.begin_case();
             source.sending();
