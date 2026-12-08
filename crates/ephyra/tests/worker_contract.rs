@@ -96,6 +96,8 @@ mod contract {
     const TIMEOUT: Duration = Duration::from_secs(1);
     const STARTUP: Duration = Duration::from_secs(1);
     const MAX_MESSAGE: usize = 4096;
+    /// How long after its reply a `ReplyThenStray` or `ReplyThenClose` worker acts.
+    const LATE: Duration = Duration::from_millis(10);
     /// A variable of this process that a cleared worker environment must not show.
     const SECRET: &str = "WORKER_CONTRACT_SECRET";
 
@@ -131,6 +133,10 @@ mod contract {
         ReplyThenCrash(i64, i32),
         /// Reply and write one more line, in one write.
         ReplyThenExtra(i64),
+        /// Reply, then write a stray line a moment later, and go on.
+        ReplyThenStray(i64),
+        /// Reply, then close stdout a moment later, and keep running.
+        ReplyThenClose(i64),
         /// Close stdout and keep running.
         CloseStdout,
         /// Reply, and from now on keep running after stdin closes.
@@ -182,7 +188,7 @@ mod contract {
             ("a parent killed with SIGKILL takes its hanging worker", parent_killed),
             ("restarts follow the policy, and stops are graceful", restarts),
             ("relative paths are this process's", relative_paths),
-            ("a death after a reply gives one verdict, fast or slow", death_after_reply),
+            ("a death or stray output after a reply gives one verdict, fast or slow", death_after_reply),
             ("seeds ignore map order, and not set order", seeds),
             ("a property over a worker shrinks within one kind of failure", shrinks),
         ];
@@ -224,9 +230,11 @@ mod contract {
 
     fn expect(step: &Step, id: u64, limit: Duration, env_keys: &[String]) -> Expect {
         match &step.action {
-            Action::Reply(v) | Action::ReplyThenCrash(v, _) | Action::ReplyThenExtra(v) => {
-                Expect::Reply(json!(v))
-            },
+            Action::Reply(v)
+            | Action::ReplyThenCrash(v, _)
+            | Action::ReplyThenExtra(v)
+            | Action::ReplyThenStray(v)
+            | Action::ReplyThenClose(v) => Expect::Reply(json!(v)),
             Action::IgnoreEof(v) => Expect::Reply(json!(v)),
             Action::Text => Expect::Protocol("does not have the expected type"),
             Action::Echo => Expect::Reply(serde_json::to_value(step).unwrap()),
@@ -246,6 +254,16 @@ mod contract {
                 expect(&Step { action: (**then).clone(), ..step.clone() }, id, limit, env_keys)
             },
             Action::CloseStdout => Expect::Protocol("closed its stdout without replying"),
+        }
+    }
+
+    /// Whether a failure is retried on a fresh worker when the worker had answered before:
+    /// a crash or a protocol error of the exchange, not an output of the wrong type.
+    fn retried(expected: &Expect) -> bool {
+        match expected {
+            Expect::Crashed(_) => true,
+            Expect::Protocol(detail) => *detail != "does not have the expected type",
+            Expect::Reply(_) | Expect::TimedOut(_) => false,
         }
     }
 
@@ -349,6 +367,8 @@ mod contract {
             (4, 15),
             (2, 16),
             (3, 17),
+            (4, 18),
+            (1, 19),
         ]);
         match pick {
             0 => Action::Reply(g.int(-1000i64..=1000)),
@@ -377,7 +397,9 @@ mod contract {
             14 => Action::ReplyThenCrash(g.int(0i64..=9), signal(g)),
             15 => Action::ReplyThenExtra(g.int(0i64..=9)),
             16 => Action::CloseStdout,
-            _ => Action::IgnoreEof(g.int(0i64..=9)),
+            17 => Action::IgnoreEof(g.int(0i64..=9)),
+            18 => Action::ReplyThenStray(g.int(0i64..=9)),
+            _ => Action::ReplyThenClose(g.int(0i64..=9)),
         }
     }
 
@@ -436,8 +458,9 @@ mod contract {
         /// The worker died after its reply (waited for) or wrote an extra line: the next
         /// call must warn with this text, replace it, and not blame its request.
         Between(String),
-        /// The worker was dying from this signal after its reply, not waited for.
-        Dying(i32),
+        /// The worker was dying, or about to write a stray line or close its stdout, after
+        /// its reply, not waited for; a note on it holds one of these texts.
+        Late(Vec<String>),
     }
 
     fn run_script(tail: usize, steps: &[Step]) -> Result<(), String> {
@@ -473,24 +496,23 @@ mod contract {
                         return Err(format!("step {i}: warnings {:?} lack {note:?}", w.warnings()));
                     }
                 },
-                After::Dying(signal) => {
-                    // Either seen dead before the request (a note, and the request went to a
-                    // fresh worker), or it died with the request in flight: then the request
+                After::Late(texts) => {
+                    // Either seen before the request (a note, and the request went to a
+                    // fresh worker), or it came with the request in flight: then the request
                     // went again to a fresh worker, under the next id, and a note says so if
-                    // it succeeded there. Never blamed on this step either way.
+                    // it succeeded there or failed differently. Never blamed on this step.
                     fresh(&mut spawns, &mut now);
-                    let death = signal_exit(signal).to_string();
                     if w.warnings().len() == warnings + 1 {
                         warnings += 1;
                         let note = w.warnings().last().unwrap();
                         if note.contains("in flight") {
                             id += 1;
                         }
-                        if !note.contains(&death) && !note.contains("closed its stdout") {
-                            return Err(format!("step {i}: note {note:?} lacks {death:?}"));
+                        if !texts.iter().any(|t| note.contains(t.as_str())) {
+                            return Err(format!("step {i}: note {note:?} lacks any of {texts:?}"));
                         }
                     } else {
-                        // In flight, and the step failed on the fresh worker too.
+                        // In flight, and the step failed the same way on the fresh worker.
                         id += 1;
                     }
                 },
@@ -498,9 +520,10 @@ mod contract {
             }
             let limit = if now.served == 0 { TIMEOUT + STARTUP } else { TIMEOUT };
             let expected = expect(step, id, limit, &env_keys);
-            if matches!(expected, Expect::Crashed(_)) && now.served > 0 {
-                // A crash on a worker that had answered before is retried once on a fresh
-                // worker, under the next id, and blamed only when it crashes there too.
+            if retried(&expected) && now.served > 0 {
+                // A crash or protocol error on a worker that had answered before is retried
+                // once on a fresh worker, under the next id, and blamed only when it fails
+                // there too.
                 id += 1;
                 fresh(&mut spawns, &mut now);
             }
@@ -523,7 +546,12 @@ mod contract {
                     wait_until_dead(w.pid().expect("a worker"))?;
                     after = After::Between(signal_exit(signal).to_string());
                 },
-                Action::ReplyThenCrash(_, signal) => after = After::Dying(signal),
+                Action::ReplyThenCrash(_, signal) => {
+                    let death = signal_exit(signal).to_string();
+                    after = After::Late(vec![death, "closed its stdout".into()]);
+                },
+                Action::ReplyThenStray(_) => after = After::Late(vec!["stray".into()]),
+                Action::ReplyThenClose(_) => after = After::Late(vec!["closed its stdout".into()]),
                 Action::ReplyThenExtra(_) => after = After::Between("without a request".into()),
                 _ => {},
             }
@@ -792,6 +820,18 @@ mod contract {
                         unsafe { libc::close(1) };
                         hang();
                     },
+                    Action::ReplyThenStray(v) => {
+                        out.write_all(reply(json!(v)).as_bytes()).unwrap();
+                        std::thread::sleep(LATE);
+                        out.write_all(format!("{}\n", json!({"stray": true})).as_bytes()).unwrap();
+                    },
+                    Action::ReplyThenClose(v) => {
+                        out.write_all(reply(json!(v)).as_bytes()).unwrap();
+                        std::thread::sleep(LATE);
+                        // SAFETY: closing our own stdout.
+                        unsafe { libc::close(1) };
+                        hang();
+                    },
                 }
                 break;
             }
@@ -1003,30 +1043,41 @@ mod contract {
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// A worker that dies right after replying to one input gives the same verdict whether
-    /// the property is fast (the death lands with the next request in flight) or slow (it
-    /// lands between requests): no other input is blamed, and the death is noted.
+    /// A worker that dies, writes a stray line or closes its stdout right after replying
+    /// to one input gives the same verdict whether the property is fast (it lands with the
+    /// next request in flight) or slow (it lands between requests): no other input is
+    /// blamed, and it is noted.
     fn death_after_reply(seed: u64) {
         let dir = tempfile::tempdir().unwrap();
-        for slow in [false, true] {
-            for run in 0..8u64 {
-                let mut w = Worker::spawn(spec(dir.path())).unwrap();
-                let config = Config::default().seed(seed ^ run).tests(40).no_regressions();
-                let warnings = std::sync::Arc::new(std::sync::Mutex::new(0usize));
-                let seen = warnings.clone();
-                let report = check(&config, gens::int(0i64..=9), move |x| {
-                    let action =
-                        if x == 7 { Action::ReplyThenCrash(x, libc::SIGSEGV) } else { Action::Reply(x) };
-                    let step = Step { stderr: Vec::new(), action, wait: false };
-                    let got: i64 = w.call(&step).unwrap_or_else(|f| f.fail());
-                    if slow {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    *seen.lock().unwrap() = w.warnings().len();
-                    got == x
-                });
-                assert!(report.failure.is_none(), "slow {slow}, run {run}: {report}");
-                assert!(*warnings.lock().unwrap() >= 1, "slow {slow}, run {run}: no death noted");
+        /// What the worker does after replying to 7.
+        type Late = fn(i64) -> Action;
+        let kinds: [(&str, Late, u64); 3] = [
+            ("crash", |x| Action::ReplyThenCrash(x, libc::SIGSEGV), 6),
+            ("stray", Action::ReplyThenStray, 6),
+            // A closed stdout with a request in flight costs the call's whole limit.
+            ("close", Action::ReplyThenClose, 2),
+        ];
+        for (kind, late, runs) in kinds {
+            for slow in [false, true] {
+                for run in 0..runs {
+                    let mut w = Worker::spawn(spec(dir.path())).unwrap();
+                    let config = Config::default().seed(seed ^ run).tests(40).no_regressions();
+                    let warnings = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+                    let seen = warnings.clone();
+                    let report = check(&config, gens::int(0i64..=9), move |x| {
+                        let action = if x == 7 { late(x) } else { Action::Reply(x) };
+                        let step = Step { stderr: Vec::new(), action, wait: false };
+                        let got: i64 = w.call(&step).unwrap_or_else(|f| f.fail());
+                        if slow {
+                            std::thread::sleep(LATE * 3);
+                        }
+                        *seen.lock().unwrap() = w.warnings().len();
+                        got == x
+                    });
+                    let at = format!("{kind}, slow {slow}, run {run}");
+                    assert!(report.failure.is_none(), "{at}: {report}");
+                    assert!(*warnings.lock().unwrap() >= 1, "{at}: nothing noted");
+                }
             }
         }
     }
@@ -1057,6 +1108,16 @@ mod contract {
         assert_eq!(got, 1);
         let records = scratch.path().join(&name).join("workers");
         assert_eq!(fs::read_dir(records).unwrap().count(), 0, "the record is removed");
+        // Without a working directory, the spawn-time one is pinned: a restart after this
+        // process moves runs the same program from the same place.
+        std::env::set_current_dir(scratch.path().join(&name)).unwrap();
+        let mut w = Worker::spawn(WorkerSpec::new("./w.sh").state_dir(None))
+            .unwrap_or_else(|f| panic!("{f}"));
+        std::env::set_current_dir(&home).unwrap();
+        w.recycle();
+        let got: i64 = w.call(&0).unwrap_or_else(|f| panic!("after a move: {f}"));
+        assert_eq!(got, 1);
+        assert_eq!(w.stats().spawns, 2);
     }
 
     /// The seed a worker receives is `seed_of` the input, and does not depend on a

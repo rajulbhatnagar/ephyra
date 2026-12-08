@@ -60,13 +60,17 @@
 //! Whatever the worker writes to stderr ends up in the failure message, and so in the
 //! report, its JSON and any log of it: treat it as persisted.
 //!
-//! A worker that dies *between* requests (after its reply, before the next request) or
-//! writes output nobody asked for is not blamed on the next input: the next call notes
-//! it in [`Worker::warnings`], starts a fresh worker and sends the request there. A
-//! death that comes after the next request was written cannot be told apart from a
-//! crash on that request, and is reported as one; the runner then re-runs the input
-//! (on a fresh worker) before shrinking, and reports the failure as flaky if it does
-//! not crash again.
+//! A worker that dies *between* requests (after its reply, before the next request),
+//! writes output nobody asked for or closes its stdout is not blamed on the next input:
+//! the next call notes it in [`Worker::warnings`], starts a fresh worker and sends the
+//! request there. When that comes too late to see before the next request is written,
+//! the request fails on the old worker; so a crash or protocol error on a worker that
+//! had answered requests before is not reported at once: the same input goes once more
+//! to a fresh worker, and only a failure there is reported. If the fresh worker
+//! answers, the first failure is a warning, and the call succeeds. The cost: a crash
+//! that needs the requests before it (a leak, a corrupted state) is a warning, not a
+//! failure. If the fresh worker fails differently, that is reported, and the first
+//! failure is a warning.
 //!
 //! # Processes
 //!
@@ -374,6 +378,9 @@ pub struct Worker {
     stats: WorkerStats,
     warnings: Vec<String>,
     leftovers: Vec<Leftover>,
+    /// The working directory at spawn, below which the state directory's components
+    /// are checked.
+    base: PathBuf,
 }
 
 impl std::fmt::Debug for Worker {
@@ -391,11 +398,26 @@ impl Worker {
     /// reported in [`leftovers`](Self::leftovers) and on stderr.
     pub fn spawn(mut spec: WorkerSpec) -> Result<Worker, WorkerFailure> {
         // Relative paths are this process's, now, whatever it does with its working
-        // directory later.
+        // directory later: the worker's working directory is pinned (to this one when
+        // none is set), and a relative program is found from it.
         let here = std::env::current_dir().unwrap_or_default();
-        spec.cwd = spec.cwd.map(|dir| here.join(dir));
+        if !here.as_os_str().is_empty() {
+            spec.cwd = Some(spec.cwd.map_or_else(|| here.clone(), |dir| here.join(dir)));
+        }
         spec.state_dir = spec.state_dir.map(|dir| here.join(dir));
-        let leftovers = spec.state_dir.as_deref().map(leftover::scan).unwrap_or_default();
+        if let Some(dir) = &spec.state_dir
+            && !leftover::prepare(dir, &here)
+        {
+            eprintln!(
+                "ephyra: warning [worker_state_dir]: {} is not a directory of its own (a link, \
+                 or under one, or not a directory), so workers are not recorded there and \
+                 leftovers are not reported",
+                dir.display()
+            );
+            spec.state_dir = None;
+        }
+        let leftovers =
+            spec.state_dir.as_deref().map(|dir| leftover::scan(dir, &here)).unwrap_or_default();
         for left in &leftovers {
             eprintln!(
                 "ephyra: warning [worker_leftover]: worker {} (recorded in {}) outlived the \
@@ -412,6 +434,7 @@ impl Worker {
             stats: WorkerStats::default(),
             warnings: Vec::new(),
             leftovers,
+            base: here,
         };
         worker.live = Some(worker.start()?);
         Ok(worker)
@@ -444,7 +467,7 @@ impl Worker {
                     // serde quotes parts of the output as they are: escape them.
                     detail: format!(
                         "its output does not have the expected type: {}",
-                        failure::escape(e.to_string().as_bytes()).replace('\n', "\\n")
+                        failure::bounded(&e.to_string())
                     ),
                 },
                 request,
@@ -491,9 +514,10 @@ impl Worker {
         self.stats
     }
 
-    /// What workers did that was not blamed on an input: died or wrote to stdout between
-    /// requests, died with a request in flight that then succeeded on a fresh worker, or
-    /// did not exit cleanly when replaced by the restart policy.
+    /// What workers did that was not blamed on an input: died, wrote to stdout or closed
+    /// it between requests; crashed or broke the protocol with a request in flight that a
+    /// fresh worker then answered, or failed differently on; or did not exit cleanly
+    /// when replaced by the restart policy.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -510,22 +534,36 @@ impl Worker {
         self.check_between_requests();
         self.retire_if_due();
         let result = match self.attempt(input) {
-            // A worker that had answered before and died with this request in flight may
-            // have been dying already, from what followed its last reply: the death comes
-            // too late to tell. The request goes once more to a fresh worker, and only a
-            // crash there is blamed on it.
-            Err(first) if matches!(first.kind, FailureKind::Crashed { .. }) && first.served > 0 => {
+            // A worker that had answered before and then crashed or broke the protocol with
+            // this request in flight may have been doing so already, from what followed its
+            // last reply (a death, a stray line, a closed stdout): it comes too late to tell.
+            // The request goes once more to a fresh worker, and only a failure there is
+            // blamed on it.
+            Err(first) if first.served > 0 && first.may_predate_request() => {
                 let retried = self.attempt(input);
-                if let (Ok((request, _, _)), FailureKind::Crashed { exit }) = (&retried, &first.kind)
-                {
-                    self.warn(format!(
-                        "worker {exit} with request {} in flight, after answering {} request{}; \
-                         the same input then succeeded on a fresh worker (request {request}), \
-                         so the death is not blamed on it",
-                        first.request,
-                        first.served,
-                        plural(first.served)
-                    ));
+                let at = format!(
+                    "with request {} in flight, after answering {} request{}",
+                    first.request,
+                    first.served,
+                    plural(first.served)
+                );
+                match &retried {
+                    Ok((request, _, _)) => {
+                        self.warn(format!(
+                            "{} {at}; the same input was then answered by a fresh worker \
+                             (request {request}), so this is not blamed on it",
+                            first.what()
+                        ));
+                    },
+                    Err(again) if again.signature() != first.signature() => {
+                        self.warn(format!(
+                            "{} {at}; the same input then failed differently on a fresh worker \
+                             (request {}), which is what is reported. The first failure: {first}",
+                            first.what(),
+                            again.request
+                        ));
+                    },
+                    Err(_) => {},
                 }
                 retried
             },
@@ -704,7 +742,8 @@ impl Worker {
                 return Err(spawn_failure(error));
             }
         }
-        live.record = spec.state_dir.as_deref().and_then(|dir| leftover::record(dir, pid));
+        live.record =
+            spec.state_dir.as_deref().and_then(|dir| leftover::record(dir, &self.base, pid));
         Ok(live)
     }
 }
@@ -861,7 +900,7 @@ impl Live {
     ) -> Result<Vec<u8>, FailureKind> {
         let mut deadline = later(limit);
         let mut written = 0;
-        let mut broken_stdin = false;
+        let mut broken_stdin = None;
         loop {
             if let Some(line) = self.next_line(max) {
                 return line;
@@ -882,19 +921,19 @@ impl Live {
                             failure::millis(limit)
                         ),
                     }
-                } else if broken_stdin {
+                } else if let Some(waited) = broken_stdin {
                     FailureKind::Protocol {
                         detail: format!(
-                            "it closed its stdin before reading the whole request and did not \
-                             reply within {}",
-                            failure::millis(limit)
+                            "it closed its stdin before reading the whole request, and neither \
+                             replied nor exited within {} of that",
+                            failure::millis(waited)
                         ),
                     }
                 } else {
                     FailureKind::TimedOut { after: limit }
                 });
             }
-            let writing = written < request.len() && !broken_stdin;
+            let writing = written < request.len() && broken_stdin.is_none();
             // The pipes to watch, each with its place in `fds`.
             let mut fds = Vec::with_capacity(3);
             let mut slot = |fd: Option<std::os::fd::RawFd>, write: bool| {
@@ -920,8 +959,9 @@ impl Live {
                     Err(_) => {
                         // The request cannot arrive whole now: wait only for the exit, if
                         // that is what closed the pipe.
-                        broken_stdin = true;
-                        deadline = deadline.min(later(BROKEN_PIPE_WAIT));
+                        let waited = BROKEN_PIPE_WAIT.min(deadline.saturating_duration_since(Instant::now()));
+                        broken_stdin = Some(waited);
+                        deadline = later(waited);
                     },
                 }
             }

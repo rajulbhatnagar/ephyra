@@ -125,6 +125,23 @@ impl WorkerFailure {
         }
     }
 
+    /// Whether this failure could have been caused by what the worker did after its last
+    /// reply, before the request was written: a death, a stray line or a closed stdout
+    /// that arrived too late to be seen between requests.
+    pub(super) fn may_predate_request(&self) -> bool {
+        matches!(self.kind, FailureKind::Crashed { .. } | FailureKind::Protocol { .. })
+    }
+
+    /// What the worker did, in a few words, for a warning.
+    pub(super) fn what(&self) -> String {
+        match &self.kind {
+            FailureKind::Crashed { exit } => format!("worker {exit}"),
+            FailureKind::TimedOut { after } => format!("worker timed out after {}", millis(*after)),
+            FailureKind::Protocol { detail } => format!("worker broke the protocol ({detail})"),
+            FailureKind::Spawn(error) => format!("worker did not start ({error})"),
+        }
+    }
+
     /// Fail the current property with this failure: panic with its message, from a site
     /// of its own for each kind (a crash by SIGSEGV, SIGABRT, SIGBUS, SIGFPE or SIGILL,
     /// by any other signal, a nonzero exit, a timeout, a protocol error, a failure to
@@ -307,6 +324,21 @@ fn is_format(c: char) -> bool {
     )
 }
 
+/// Text that quotes what a worker wrote (a serde error), escaped onto one line and cut
+/// to a bounded length.
+pub(super) fn bounded(text: &str) -> String {
+    const SHOWN: usize = 240;
+    let escaped = escape(text.as_bytes()).replace('\n', "\\n");
+    if escaped.len() <= SHOWN {
+        return escaped;
+    }
+    let mut end = SHOWN;
+    while !escaped.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}... ({} bytes)", &escaped[..end], text.len())
+}
+
 /// A bounded excerpt of a line a worker wrote, for a protocol error.
 pub(super) fn excerpt(bytes: &[u8]) -> String {
     const SHOWN: usize = 120;
@@ -335,6 +367,15 @@ mod tests {
         assert_eq!(escape("\u{61c}\u{ad}\u{e0041}".as_bytes()), "\\u{61c}\\u{ad}\\u{e0041}");
         // A cut through a character: its bytes are escaped one by one.
         assert_eq!(escape(&"é".as_bytes()[1..]), "\\xa9");
+    }
+
+    #[test]
+    fn quoted_text_is_bounded() {
+        assert_eq!(bounded("a\nb"), "a\\nb");
+        let long = format!("invalid type: string \"{}\"", "é".repeat(500));
+        let cut = bounded(&long);
+        assert!(cut.len() < 300, "{cut}");
+        assert!(cut.ends_with(&format!("... ({} bytes)", long.len())), "{cut}");
     }
 
     #[test]
