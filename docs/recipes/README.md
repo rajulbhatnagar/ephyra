@@ -2,9 +2,9 @@
 
 One page per kind of target. Each has the same five parts: build the target
 instrumented, the worker, the property, checking attribution (the report's
-`coverage source:` and `missing coverage:` lines), and the traps. Each page's
-example is a run-length encoder with the same bug, and its report is the one the
-example printed.
+`coverage source:` and `missing coverage:` lines), and the traps. The worker
+pages' example is a run-length encoder with the same bug, and the report quoted is
+one the example printed.
 
 | Code under test | Page | Worker | Coverage source |
 |---|---|---|---|

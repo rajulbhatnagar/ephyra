@@ -140,15 +140,15 @@ ephyra: FAILED, property panicked: worker exited with code 101 on request 208, a
   that keeps running makes every input's coverage noisy; stop it, or run the property
   with `Restart::EveryCase`.
 - **Forks share counters** with the parent; a forked child's work is the request's.
-- **The main thread must wait in a read of stdin.** ephyra reads the counters once the
-  process is blocked reading its next request, so what it runs after a reply is that
+- **The main thread must wait in a read of stdin, or a poll.** ephyra reads the counters
+  once the process is blocked waiting for its next request, so what it runs after a reply is that
   input's. A program that waits elsewhere (a JVM, a thread parked on a futex) is never
   seen idle, and ephyra stops waiting for it, with a warning.
 - **A large binary:** narrow `config.coverage.filter`, so only the selected functions'
   counters are read for each input.
 - **LLVM versions.** Another raw profile version than 10 or 11 is refused, with a
   `coverage_source` warning, and every input's coverage is then missing.
-- **clang and macOS are untried** by ephyra's tests; the Rust path is the one tested.
+- **clang is untried** by ephyra's tests; the Rust path is the one tested.
   Where continuous mode does not work, a fallback is a worker that calls
   `__llvm_profile_write_buffer` after each reply and reports the counters in the generic
   wire format ([API.md](../../API.md), "Coverage from a worker").

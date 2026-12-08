@@ -576,8 +576,10 @@ fn spawn_worker(build: &Path, out: &Path) -> Worker {
 enum Answer {
     Ok,
     Fail(String, String),
-    Hang,
-    Died,
+    /// No reply in time, with the driver's account (the stderr tail: faulthandler's stacks).
+    Hang(String),
+    /// The worker died, with its exit and stderr tail.
+    Died(String),
 }
 
 fn ask(worker: &mut Worker, case: &Value) -> Answer {
@@ -588,9 +590,11 @@ fn ask(worker: &mut Worker, case: &Value) -> Answer {
             v["msg"].as_str().unwrap_or("").into(),
         ),
         Err(f) => match f.kind {
-            FailureKind::TimedOut { .. } => Answer::Hang,
+            FailureKind::TimedOut { .. } => Answer::Hang(f.to_string()),
+            FailureKind::Crashed { .. } => Answer::Died(f.to_string()),
             FailureKind::Protocol { .. } => Answer::Fail("harness__error__protocol".into(), f.to_string()),
-            _ => Answer::Died,
+            // no worker to blame a case on: a harness error, not a crash finding
+            _ => Answer::Fail("harness__error__spawn".into(), f.to_string()),
         },
     }
 }
@@ -656,11 +660,14 @@ struct Stats {
     /// cases that failed with a signature already reported by this process (passed on, not re-reported)
     known_skips: HashMap<String, u64>,
     masks: Value,
+    /// `Worker::warnings`: failures not blamed on a case
+    worker_warnings: u64,
 }
 
 fn write_stats(out: &Path, s: &Stats) {
     let v = json!({"cases": s.cases, "failures": s.failures, "signatures": s.per_sig, "harness_errors": s.harness_errors,
-                    "known_sig_skips": s.known_skips, "masks": s.masks});
+                    "known_sig_skips": s.known_skips, "masks": s.masks,
+                    "worker_warnings": s.worker_warnings});
     let tmp = out.join("stats.json.tmp");
     fs::write(&tmp, v.to_string()).unwrap();
     fs::rename(tmp, out.join("stats.json")).unwrap();
@@ -703,12 +710,12 @@ fn main() {
     let out = PathBuf::from(&a[4]);
     fs::create_dir_all(out.join("findings")).unwrap();
     let deadline = Instant::now() + Duration::from_secs(secs);
-    let mut stats = Stats { cases: 0, failures: 0, per_sig: HashMap::new(), harness_errors: 0, known_skips: HashMap::new(), masks: json!({}) };
+    let mut stats = Stats { cases: 0, failures: 0, per_sig: HashMap::new(), harness_errors: 0, known_skips: HashMap::new(), masks: json!({}), worker_warnings: 0 };
     write_stats(&out, &stats);
 
     let mut worker = spawn_worker(&build, &out);
     let source = worker.coverage_source();
-    let mut warned = 0;
+    let cases_coverage = std::env::var("LITELLM_SHIM_COVERAGE").map_or(true, |m| m == "cases");
     let providers = ["anthropic", "openai", "gemini", "bedrock"];
     let mut round: u64 = 0;
     // keep some time for shrinking and a clean worker exit
@@ -725,6 +732,10 @@ fn main() {
             .no_regressions()
             .coverage_source(source.clone())
             .observer(worker.observer());
+        if cases_coverage {
+            // the coverage grid of each round, litellm's files only (source_roots)
+            config.coverage.html = Some(out.join("grid"));
+        }
         config.shrink.max_steps = 300;
         config.shrink.timeout_ms = Some(left.min(Duration::from_secs(40)).as_millis() as u64);
         let mut first: Option<String> = None;
@@ -736,8 +747,8 @@ fn main() {
             let (sig, msg) = match ask(&mut worker, &case) {
                 Answer::Ok => return,
                 Answer::Fail(s, m) => (s, m),
-                Answer::Hang => (format!("hang__timeout__{provider}"), "no answer within 60 s".into()),
-                Answer::Died => (format!("crash__worker_died__{provider}"), "worker process died".into()),
+                Answer::Hang(m) => (format!("hang__timeout__{provider}"), m),
+                Answer::Died(m) => (format!("crash__worker_died__{provider}"), m),
             };
             // A signature this process already reported is passed on so the search
             // keeps looking for other bugs (the controller caps findings per signature anyway).
@@ -756,13 +767,10 @@ fn main() {
         stats.cases += report.tests;
         // the report, with its `coverage source:`, `missing coverage:` and `worker:` lines
         eprintln!("{report}");
-        // what the workers did that no input was blamed for (deaths between cases, a
-        // failure a fresh worker did not repeat)
-        for w in &worker.warnings()[warned..] {
-            eprintln!("worker warning: {w}");
-        }
-        warned = worker.warnings().len();
-        eprintln!("worker stats: {:?}", worker.stats());
+        // What the workers did that no case was blamed for (deaths between cases, a crash
+        // a fresh worker did not repeat): ephyra prints each to stderr (search.log) as it
+        // happens; stats.json counts them.
+        stats.worker_warnings = worker.warnings().len() as u64;
         if let (Some(sig), Some((msg, case))) = (first, minimal) {
             if !report.passed() {
                 if sig.starts_with("harness__") {
@@ -775,8 +783,11 @@ fn main() {
                 write_finding(&out, &mut stats, &sig, &msg, &case, rseed, &build);
             }
         }
-        if let Ok(v) = worker.call::<_, Value>(&json!({"counts": 1})) {
-            stats.masks = v["counts"].clone();
+        // only a live worker: a fresh one would start just to report empty counts
+        if worker.pid().is_some() {
+            if let Ok(v) = worker.call::<_, Value>(&json!({"counts": 1})) {
+                stats.masks = v["counts"].clone();
+            }
         }
         write_stats(&out, &stats);
     }

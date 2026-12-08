@@ -96,9 +96,10 @@ ephyra: FAILED, property panicked: assertion `left == right` failed
 - `coverage source: node (block counts)` says the coverage is V8's, by line, with counts.
 - `missing coverage: 0 inputs`: every input's coverage arrived.
 - Functions are named by their file's path below the worker's working directory
-  (`js::rle::decode`); a closure's lines count as the named function's around it, and an
-  anonymous function at a module's top level (the harness's arrow function here) is not
-  counted.
+  (`js::rle::decode`); a closure's lines count as the named function's around it, and a
+  function V8 names nothing is `<anonymous>`. The harness's one-line arrow function is
+  not in the table: its line starts outside it (at `module.exports`), so it owns no
+  line.
 - `worker: 0 spawns` means the run kept the process `Worker::spawn` started.
 
 ## 5. Traps

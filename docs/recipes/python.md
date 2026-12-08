@@ -154,8 +154,12 @@ ephyra: FAILED, property panicked: assertion `left == right` failed
 - **Other threads.** Lines that the worker's other threads run during a request count as
   that request's.
 - **Timeouts.** A call waits `WorkerSpec::timeout` (default 10 s); the shim dumps every
-  thread's traceback to stderr at 90% of it, so a timeout's message shows where the
-  worker was.
+  thread's traceback to stderr at 90% of each request's `deadline_ms` (the first request
+  to a fresh worker also has the startup timeout), so a timeout's message shows where
+  the worker was. A handler that sets its own `faulthandler.dump_traceback_later`
+  replaces the shim's.
+- **`SystemExit` and `KeyboardInterrupt`** are not caught: `sys.exit()` in the code
+  under test ends the worker, a crash.
 
 The ported LiteLLM case study ([`case-studies/litellm/harness`](../../case-studies/litellm/harness))
 drives a large Python library this way.

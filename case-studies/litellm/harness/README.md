@@ -6,12 +6,17 @@ and builds the Rust driver `<build>/search`. It also copies `worker.py`, writes 
 from the tree. Python 3.12 or later.
 
 `run.sh <build> <seed> <secs> <out>` starts one driver process. The driver owns one long-lived Python worker
-(`worker.py`), driven by `ephyra::worker`: a cleared environment plus the variables `env.sh` sets, its own
-process group, a 60 s timeout per case and a fresh worker after a crash or a timeout. The worker answers
+(`worker.py`), driven by `ephyra::worker`: an environment cleared except `PATH`, `LANG` and the litellm
+variables `env.sh` sets, its own process group, a 60 s timeout per case (the first case on a fresh worker also
+gets the 180 s allowed for its start) and a fresh worker after a crash or a timeout. A crash that a fresh
+worker does not repeat on the same case is a warning in `search.log`, counted as `worker_warnings` in
+`stats.json`, not a finding. The worker answers
 through `ephyra_worker.serve`, which reports the litellm lines each case ran: each case's lines in coverage
 mode, each line once (novelty only) otherwise (`LITELLM_SHIM_COVERAGE`, given to the worker as
 `EPHYRA_SHIM_COVERAGE`). Each report has `coverage source: python (lines)`, `missing coverage:` and `worker:`
-lines, and in coverage mode fault localization ranks litellm's functions; the grid shows litellm's files only.
+lines, and in coverage mode fault localization ranks litellm's functions and each round writes a coverage grid
+to `<out>/grid/` (litellm's files only). In plain mode (novelty only) each round starts a fresh worker, so the
+mask counts in `stats.json` are the last round's.
 The worker runs a local mock HTTP server on 127.0.0.1 with TCP_NODELAY. The driver repeatedly runs
 `ephyra::check` (200 tests, 30 s or less per call) and alternates between providers, and prints each report
 and the worker's warnings to `search.log`.
@@ -206,7 +211,8 @@ counted in `stats.json` under `known_sig_skips`.
    (exception_mapping_utils "gateway timeout error"), 500 may be APIConnectionError and 502 BadGatewayError.
    Messages are neutral (none of the words the mapping matches: context, rate, quota, ...). Per-call time is
    summed in `err_ms_<provider>_<api>[_stream]_<status>`. A case close to the 60 s hang limit dumps every
-   thread's stack to the worker's stderr (`faulthandler`), whose last 64 KiB are in the failure message.
+   thread's stack to the worker's stderr (`faulthandler`); its last 64 KiB are in the finding's message, with the
+   exit or signal for a crash.
 
 12. `router` (Router retries and fallbacks, on a fifth of the cases: Case `rt`, run after `error`): a
    `litellm.Router` with a `primary` model group (1 or 2 deployments of the case's model) and a `backup` group
@@ -258,16 +264,18 @@ thinking is compared apart from tool_use blocks (only the order within a kind is
 
 Each finding is `findings/<sig>/<n>/` with `finding.json`, `case.json`, `signature`, a copy of `worker.py` and
 `repro.sh`. `repro.sh <build>` runs `worker.py --repro`, which exits 1 when the same signature fails again and
-0 otherwise.
+0 otherwise. `repro.sh` runs with the shell's environment plus `env.sh`, not the search's cleared one.
 
 ## Throughput
+
+Measured before the port to `ephyra::worker` (coverage then came from coverage.py):
 
 | Build | Cases per run | Rate | Failures |
 |---|---|---|---|
 | Plain, 4 parallel runs of 240 s | about 6,000 | about 25 cases/s per process | 3 per run (0.05%) |
 | Coverage, 2 parallel runs of 240 s | about 1,060 | about 4.5 cases/s | 3 per run |
 
-The coverage runs (coverage.py, before the port to `ephyra::worker`) reached 26% of `litellm/` lines.
+The coverage runs reached 26% of `litellm/` lines.
 
 Each case makes 2 litellm calls plus `stream_chunk_builder` and 2 cost calls. The ephyra report `tests`
 equal `cases` minus the failing cases.

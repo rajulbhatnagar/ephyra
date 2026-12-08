@@ -161,8 +161,9 @@ ephyra: FAILED, property panicked: assertion `left == right` failed
   every spawn. Narrow the includes, or raise `Java::table_timeout` (default 5 minutes).
 - **A crash loses its request's coverage.** `Runtime.halt`, a JVM abort or a kill leaves
   no reply, so that input is counted in `missing coverage`.
-- **A JVM costs about 130 to 160 ms to start,** plus `MapGen`: shrinking a crash, which
-  restarts the worker for every candidate, is slow. `Restart::EveryCase` is slower still.
+- **A JVM costs about 130 to 160 ms to start** (`MapGen` runs only at `Worker::spawn`,
+  not at a restart): shrinking a crash, which restarts the worker for every candidate,
+  is slow. `Restart::EveryCase` is slower still.
 - **Whatever the worker prints to stderr is persisted.** Its tail is in every worker
   failure's message, and so in the report's text and JSON, in the `ephyra` command's run
   logs under `.ephyra/` and in any log of the test output.
