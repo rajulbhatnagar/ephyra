@@ -63,3 +63,21 @@ fn coverage_matches_the_build() {
         assert!(report.coverage.is_none(), "{report}");
     }
 }
+
+/// The packaged worker driver talks to a `/bin/sh` worker.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_answers() {
+    use ephyra::worker::{
+        Worker,
+        WorkerSpec,
+    };
+    let script = r#"while read line; do
+        id=${line#'{"id":'}; id=${id%%,*}
+        printf '{"id":%s,"output":"ok"}\n' "$id"
+    done"#;
+    let spec = WorkerSpec::new("/bin/sh").args(["-c", script]).state_dir(None);
+    let mut worker = Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+    let reply: String = worker.call(&[1, 2, 3]).unwrap_or_else(|f| f.fail());
+    assert_eq!(reply, "ok");
+}

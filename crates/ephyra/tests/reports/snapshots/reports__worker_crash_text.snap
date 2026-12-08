@@ -1,0 +1,16 @@
+---
+source: crates/ephyra/tests/reports/main.rs
+expression: report.to_string()
+---
+ephyra: FAILED, property panicked: worker was killed by SIGTERM (signal 15) on request 3, after answering 0 requests since it started
+  stderr (last 29 of 29 bytes):
+    | about to crash, \x1b[31mred\x1b[0m
+  at crates/ephyra/src/worker/failure.rs:[L:C]
+  counterexample: 0
+  original:       1 (size 0, iteration 0)
+  shrinking: 1 of 1 candidates accepted in [time]
+  after 0 passing tests (0 distinct, 0 discarded) in [time]
+  reproduce: EPHYRA_REPLAY=24301:0
+  or rerun the whole search: Config::default().seed(24301)
+  timing: property median [time], p90 [time], max [time]; generation median [time], p90 [time], max [time]
+    slowest input: [input]

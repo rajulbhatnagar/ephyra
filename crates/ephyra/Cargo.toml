@@ -13,7 +13,7 @@ rust-version.workspace = true
 include = ["src/**", "build.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE"]
 
 [package.metadata.docs.rs]
-features = ["coverage"]
+features = ["coverage", "worker"]
 
 [features]
 default = ["json", "derive"]
@@ -33,6 +33,9 @@ coverage = ["coverage-model", "dep:rustc-demangle", "dep:miniz_oxide", "dep:obje
 # Assume the build is instrumented even when the build script cannot see
 # the flag (profile rustflags, `cargo rustc -- ...`).
 coverage-force = ["coverage"]
+# `ephyra::worker`: a driver for a long-lived worker process spoken to in JSON
+# lines (Linux only for now). Needs `json` for the framing.
+worker = ["json", "dep:libc"]
 
 [dependencies]
 rustc-demangle = { version = "0.1", optional = true }
@@ -44,10 +47,23 @@ rand_chacha = "0.9"
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [dev-dependencies]
 insta = { version = "1.48", features = ["filters"] }
 serde_json = "1.0"
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+# The scripted worker of `worker_contract` kills itself with a chosen signal.
+libc = "0.2"
+
+# The worker contract re-executes its own binary as the scripted worker, so it
+# owns `main`: libtest would print to the stdout the worker answers on.
+[[test]]
+name = "worker_contract"
+harness = false
 
 [lints.rust]
 missing_docs = "warn"

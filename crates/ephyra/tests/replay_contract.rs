@@ -16,6 +16,9 @@
 //!   `loops::perf_fuzz`, or a custom search as `#[ephyra::test(search = ...)]` runs it. A
 //!   run under another name replays nothing. If the property now discards the saved
 //!   input, the runner counts it as stale.
+//! - **A worker crash** (with the `worker` feature, on Linux) replays from `EPHYRA_REPLAY`
+//!   in a fresh process, under `Restart::EveryCase`: the replayed input crashes its worker
+//!   the same way.
 //!
 //! See CONTRIBUTING.md, "Bugs: a property for the class, and a regression entry".
 #![cfg(feature = "json")]
@@ -311,3 +314,103 @@ const INPUTS: &[Input] = &[
         })
     }),
 ];
+
+/// A worker crash found by one run replays from `EPHYRA_REPLAY` in another process, under
+/// `Restart::EveryCase`: the original input is regenerated, sent to a fresh worker, and
+/// crashes it with the same signal, before any random input.
+#[cfg(all(feature = "worker", target_os = "linux"))]
+mod worker_replay {
+    use std::{
+        os::unix::process::CommandExt,
+        process::Command,
+        time::Duration,
+    };
+
+    use ephyra::{
+        Config,
+        Report,
+        check,
+        gens,
+        worker::{
+            Restart,
+            Worker,
+            WorkerSpec,
+        },
+    };
+
+    /// A `/bin/sh` worker that echoes its input, and kills itself with SIGTERM on an input
+    /// of 50 or more.
+    fn worker() -> Worker {
+        let script = r#"while read line; do
+            id=${line#'{"id":'}; id=${id%%,*}
+            x=${line##*'"input":'}; x=${x%'}'}
+            if [ "$x" -ge 50 ]; then kill -TERM $$; fi
+            printf '{"id":%s,"output":%s}\n' "$id" "$x"
+        done"#;
+        let spec = WorkerSpec::new("/bin/sh")
+            .args(["-c", script])
+            .restart(Restart::EveryCase)
+            .timeout(Duration::from_secs(5))
+            .state_dir(None);
+        Worker::spawn(spec).expect("/bin/sh starts")
+    }
+
+    fn run(config: &Config) -> Report {
+        let mut w = worker();
+        check(config, gens::int(0u32..=99), move |x| {
+            let echoed: u32 = w.call(&x).unwrap_or_else(|f| f.fail());
+            assert_eq!(echoed, x);
+        })
+    }
+
+    #[test]
+    fn a_worker_crash_replays_from_ephyra_replay() {
+        let mut seeds = ephyra::Source::new(47, 0);
+        for _ in 0..4 {
+            let seed = seeds.int(0u64..=u64::MAX);
+            let first = run(&Config::default().seed(seed).tests(200).no_regressions());
+            let failure = first.failure.as_ref().expect("an input of 50 or more crashes");
+            assert!(failure.message.as_deref().unwrap_or("").contains("SIGTERM"), "{first}");
+            let point = failure.replay.expect("a drawn input has a replay point");
+            let mut child = Command::new(std::env::current_exe().unwrap());
+            for (key, _) in std::env::vars() {
+                if key.starts_with("EPHYRA_") || key.starts_with("RUST_TEST_") {
+                    child.env_remove(key);
+                }
+            }
+            let output = child
+                .args(["worker_replay::replayed_in_a_child", "--exact", "--ignored", "--nocapture"])
+                .env("EPHYRA_REPLAY", format!("{}:{}", point.seed, point.iteration))
+                .env("EPHYRA_COVERAGE", "0")
+                .env("WORKER_REPLAY_ORIGINAL", &failure.original.debug)
+                .process_group(0)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "seed {seed}: the replay in a child did not reproduce the crash:\n{text}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    /// Run by the test above, with `EPHYRA_REPLAY` set: the replay point crashes the
+    /// worker again, as the original did, before any random input.
+    #[test]
+    #[ignore = "run in a child process"]
+    fn replayed_in_a_child() {
+        let Ok(original) = std::env::var("WORKER_REPLAY_ORIGINAL") else {
+            return;
+        };
+        let replay = std::env::var("EPHYRA_REPLAY").expect("EPHYRA_REPLAY is set");
+        // A different seed, and no random inputs: only the replay point can fail.
+        let report = run(&Config::default().seed(1).tests(0).no_regressions());
+        let failure = report.failure.as_ref().expect("the replay point fails");
+        assert_eq!(failure.original.debug, original, "{report}");
+        assert_eq!(format!("{}:{}", failure.seed, failure.iteration), replay, "{report}");
+        assert!(failure.message.as_deref().unwrap_or("").contains("SIGTERM"), "{report}");
+        assert_eq!(report.iterations, 0, "{report}");
+        assert!(!failure.flaky, "{report}");
+    }
+}
