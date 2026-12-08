@@ -3,7 +3,9 @@
 
 // A worker for the LLVM child test, built by the test with rustc alone (no crates) and
 // continuous-mode coverage. It speaks ephyra's JSON lines for string inputs without
-// quotes or escapes, and aborts on the input `crash`. It runs no ephyra code.
+// quotes or escapes, and aborts on the input `crash`, and on the request after the input
+// `arm` before it replies. After replying to the input `after`, it sleeps, then runs
+// `after_reply`. It runs no ephyra code.
 
 mod classify;
 
@@ -14,6 +16,7 @@ use std::io::{
 
 fn main() {
     let mut out = std::io::stdout().lock();
+    let mut armed = false;
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { return };
         let id: String = line
@@ -30,13 +33,30 @@ fn main() {
             std::process::abort();
         }
         let output = classify::classify(input);
+        if armed {
+            eprintln!("child: aborting before replying to request {id}");
+            std::process::abort();
+        }
+        armed = input == "arm";
         let reply = writeln!(out, "{{\"id\":{id},\"output\":\"{output}\"}}");
         if reply.and_then(|()| out.flush()).is_err() {
             return;
+        }
+        // Work after the reply, before the next request is read: the input's.
+        if input == "after" {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            after_reply(&id);
         }
     }
     // Work after the last request, which is no input's.
     if std::env::args().count() < 5 {
         eprintln!("child: stdin closed");
+    }
+}
+
+#[inline(never)]
+fn after_reply(id: &str) {
+    if id.len() < 20 {
+        eprintln!("child: after replying to request {id}");
     }
 }

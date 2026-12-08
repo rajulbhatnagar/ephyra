@@ -390,8 +390,9 @@ impl WorkerSpec {
     /// counts, and the worker runs no ephyra code. `binary` is the instrumented
     /// program the worker runs (the program itself, or what it `exec`s, so the
     /// process keeps its pid); its coverage mapping and names are read from it.
-    /// A relative path is resolved against this process's working directory at
-    /// spawn. Needs the `coverage` feature.
+    /// It is found as the program is: a relative path with a directory part
+    /// from the worker's [working directory](Self::cwd), a bare name on `PATH`.
+    /// Needs the `coverage` feature.
     ///
     /// Build the binary with `-C instrument-coverage -C
     /// llvm-args=-runtime-counter-relocation` (rustc), or `-fprofile-instr-generate
@@ -408,12 +409,15 @@ impl WorkerSpec {
     /// (`Config::coverage.filter`) are read for each input, so a narrow filter
     /// keeps a large binary cheap.
     ///
-    /// What a process runs before its first request is the run's, not an input's.
-    /// A process started during an input (after a crash, say) is counted from the
-    /// first process's startup, so the input is not credited with it. A crashing
-    /// input keeps what it ran: the counters are in the file. Threads of the worker
-    /// that run between requests are credited to the next input or the run; a
-    /// worker that forks shares its counters with its children.
+    /// What a process runs before its first request is the run's, not an input's,
+    /// whenever it starts: each process's counters are read once it waits for its
+    /// first request. After a reply, the counters are read once the process is
+    /// blocked reading its next request (Linux's `/proc/<pid>/syscall` shows it),
+    /// so what it runs after the reply is the input's. A crashing input keeps what
+    /// it ran: the counters are in the file. What a request that the worker retries
+    /// on a fresh process ran on the first is the run's. Threads of the worker that
+    /// run between requests are credited to the run; a worker that forks shares its
+    /// counters with its children.
     #[cfg(feature = "coverage")]
     pub fn llvm_coverage(mut self, binary: impl Into<PathBuf>) -> Self {
         self.llvm_binary = Some(binary.into());
@@ -530,7 +534,7 @@ impl Worker {
         #[cfg(feature = "coverage")]
         let llvm = match spec.llvm_binary.as_mut() {
             Some(binary) => {
-                *binary = here.join(&*binary);
+                *binary = find_binary(binary, spec.cwd.as_deref().unwrap_or(&here), &spec.env);
                 let source = crate::coverage::llvm_child::LlvmChild::new(binary.clone()).map_err(
                     |error| {
                         WorkerFailure {
@@ -771,6 +775,10 @@ impl Worker {
             // The request goes once more to a fresh worker, and only a failure there is
             // blamed on it. A bad reply that carries this request's id is this request's.
             Err((first, true)) if first.served > 0 => {
+                #[cfg(feature = "coverage")]
+                if let Some(llvm) = &self.llvm {
+                    llvm.retrying();
+                }
                 let retried = self.attempt(input).map_err(|(failure, _)| failure);
                 let at = format!(
                     "with request {} in flight, after answering {} request{}",
@@ -1042,6 +1050,31 @@ impl Drop for Worker {
             llvm.stopped();
         }
     }
+}
+
+/// The binary `WorkerSpec::llvm_coverage` names, found as the program is: a
+/// relative path with a directory part from the worker's working directory
+/// `cwd`, a bare name on the `PATH` the worker runs with (this process's when
+/// its environment sets none), else in `cwd`.
+#[cfg(feature = "coverage")]
+fn find_binary(binary: &Path, cwd: &Path, env: &Env) -> PathBuf {
+    if binary.is_absolute() {
+        return binary.to_path_buf();
+    }
+    if binary.components().count() == 1 {
+        let path = env
+            .resolve(std::env::vars_os())
+            .into_iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value)
+            .or_else(|| std::env::var_os("PATH"));
+        let mut found =
+            path.iter().flat_map(std::env::split_paths).map(|dir| cwd.join(dir).join(binary));
+        if let Some(found) = found.find(|candidate| candidate.is_file()) {
+            return found;
+        }
+    }
+    cwd.join(binary)
 }
 
 /// The request line: the input in canonical JSON, behind the id, seed and deadline.

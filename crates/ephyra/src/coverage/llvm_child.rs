@@ -13,20 +13,31 @@
 //! [`profraw::VERSIONS`]), the regions and names from the binary given to
 //! `WorkerSpec::llvm_coverage`, and then only the counters of the run's
 //! selection (its window) from each process's file. A process's file is read
-//! a last time and deleted when the next one starts, and the directory is
-//! removed when the worker is dropped.
+//! a last time and deleted when the next one starts, with any other file in
+//! the directory (a grandchild's), and the directory is removed when the
+//! worker is dropped.
+//!
+//! A process's counters are read once it is idle: blocked reading its next
+//! request, as `/proc/<pid>/syscall` shows. What it runs after a reply, up
+//! to that read, is then the input's every time, not depending on how soon
+//! the counters are read. When that cannot be seen (no access to the file,
+//! or the process does not become idle in time), the counters are read
+//! without waiting from then on, with a note.
 //!
 //! What is credited to whom:
 //!
-//! - What a process ran before its first request (its startup) is the run's.
-//! - What it ran during an input is the input's, including what a process
-//!   that crashed on it ran: its counters stay in the file.
-//! - A process started during an input (after a crash, or by the restart
-//!   policy) starts with its startup already run: its counters are taken
-//!   relative to the startup of the first process, which is the same for the
-//!   same binary unless the startup depends on something that changes.
+//! - What a process ran before its first request (its startup) is the run's:
+//!   it is read when the first request is about to be sent, once the process
+//!   waits for it.
+//! - What it ran during an input is the input's, including what it ran after
+//!   its reply until it was idle, and what a process that crashed on the
+//!   input ran: its counters stay in the file.
+//! - What it ran between inputs is the run's (an unbracketed call, a thread).
+//! - When the worker retries a request on a fresh process, what the first
+//!   process ran of it is the run's, as the worker does not blame the input.
 //! - A process whose profile cannot be read makes every input it served
-//!   missing, with the reason.
+//!   missing, with the reason; a binary whose profiles are all refused (an
+//!   unknown raw profile version, say) makes every input missing.
 
 use std::{
     collections::BTreeMap,
@@ -82,8 +93,12 @@ use super::{
 /// How long the source waits for a process that has not been sent a request
 /// to have written its profile.
 const PROFILE_WAIT: Duration = Duration::from_secs(2);
-/// How long the first process's startup counters may take to settle.
-const SETTLE: Duration = Duration::from_millis(50);
+/// How long the source waits for a process to be idle after a reply.
+const IDLE_WAIT: Duration = Duration::from_secs(1);
+/// How long it waits for a fresh process to be idle, its startup done.
+const STARTUP_WAIT: Duration = Duration::from_secs(5);
+/// The most notes kept for a run.
+const MAX_NOTES: usize = 16;
 
 type Reader = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -115,6 +130,10 @@ struct Proc {
     requested: bool,
     /// A request was sent to it and not answered.
     in_flight: bool,
+    /// It was sent a request of the current input.
+    this_case: bool,
+    /// It is gone: it is not waited for to be idle.
+    gone: bool,
     /// Its counters over the read range when last read.
     seen: Option<Vec<u64>>,
     /// Why its profile can no longer be read.
@@ -129,6 +148,8 @@ impl Proc {
             header: None,
             requested: false,
             in_flight: false,
+            this_case: false,
+            gone: false,
             seen: None,
             lost: None,
         }
@@ -143,19 +164,34 @@ struct State {
     /// Why no profile of this binary can be read (the raw profile version,
     /// say): every input is missing.
     refused: Option<String>,
+    /// What the model could not take from the binary; kept across runs.
+    model_notes: Vec<String>,
     /// The counters read: the run's window, else the whole section once known.
     range: Range<usize>,
     process: Option<Proc>,
-    /// The first process's counters after its startup, over the range then.
-    startup: Option<(Range<usize>, Vec<u64>)>,
     /// Growth during requests not yet handed out, by counter: the input's.
     pending: BTreeMap<usize, u64>,
     /// Growth outside requests (a process's startup) not yet handed out: the
     /// run's.
     outside: BTreeMap<usize, u64>,
+    /// An input is between `begin_case` and `end_case`.
+    in_case: bool,
     /// Why the current input's coverage is missing.
     missing: Option<String>,
+    /// Why processes are no longer waited for to be idle, once they are not.
+    unwatched: Option<String>,
     notes: Vec<String>,
+}
+
+impl State {
+    /// Note `why` for the run's report, once, up to [`MAX_NOTES`].
+    fn note(&mut self, why: String) {
+        if self.notes.len() < MAX_NOTES && !self.notes.contains(&why) {
+            self.notes.push(why);
+        } else if self.notes.len() == MAX_NOTES {
+            self.notes.push("further notes of the llvm child source are left out".to_string());
+        }
+    }
 }
 
 impl LlvmChild {
@@ -167,12 +203,14 @@ impl LlvmChild {
             model: Arc::new(Model::new(Vec::new(), Some(SourceMap::default()))),
             layout: None,
             refused: None,
+            model_notes: Vec::new(),
             range: 0..0,
             process: None,
-            startup: None,
             pending: BTreeMap::new(),
             outside: BTreeMap::new(),
+            in_case: false,
             missing: None,
+            unwatched: None,
             notes: Vec::new(),
         };
         Ok(LlvmChild { binary, dir, state: Mutex::new(state), reader: Mutex::new(None) })
@@ -189,10 +227,16 @@ impl LlvmChild {
 
     /// A worker process is about to start: the one before it is gone, so its
     /// profile is read a last time and deleted (before a new process could
-    /// take its pid, and so its file name).
+    /// take its pid, and so its file name), and so is any other profile in
+    /// the directory, a grandchild's.
     pub(crate) fn starting(&self) {
         let mut state = self.lock();
         self.retire(&mut state);
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// A worker process started, with this pid.
@@ -203,16 +247,20 @@ impl LlvmChild {
     /// A request is about to be sent to the current worker process.
     pub(crate) fn sending(&self) {
         let mut state = self.lock();
-        // The startup of the first process, before its first request, is what
-        // later processes are taken relative to: read it now if it was not.
-        if state.startup.is_none()
-            && state.process.as_ref().is_some_and(|p| !p.requested && p.seen.is_none())
-        {
-            self.read(&mut state, true, false);
+        // A fresh process's startup is the run's: read it once the process
+        // waits for its first request.
+        if state.process.as_ref().is_some_and(|p| !p.requested) {
+            self.read(&mut state, true, true);
         }
-        if let Some(p) = state.process.as_mut() {
-            p.requested = true;
-            p.in_flight = true;
+        let in_case = state.in_case;
+        let Some(p) = state.process.as_mut() else {
+            return;
+        };
+        p.requested = true;
+        p.in_flight = true;
+        p.this_case |= in_case;
+        if in_case && let Some(lost) = p.lost.clone() {
+            state.missing.get_or_insert(lost);
         }
     }
 
@@ -220,6 +268,16 @@ impl LlvmChild {
     pub(crate) fn replied(&self) {
         if let Some(p) = self.lock().process.as_mut() {
             p.in_flight = false;
+        }
+    }
+
+    /// The request in flight is about to be retried on a fresh process: what
+    /// the current one ran of it is the run's, as the worker does not blame
+    /// the input for its failure.
+    pub(crate) fn retrying(&self) {
+        if let Some(p) = self.lock().process.as_mut() {
+            p.in_flight = false;
+            p.this_case = false;
         }
     }
 
@@ -242,12 +300,13 @@ impl LlvmChild {
 
     /// Read the current process a last time, delete its profile and forget it.
     /// What it ran since it was last read is the input's if it died with a
-    /// request in flight, else the run's (it ran after its last reply: an exit,
-    /// a thread).
+    /// request in flight, else the run's (it ran after it was last read idle:
+    /// an exit, a thread).
     fn retire(&self, state: &mut State) {
-        let Some(p) = &state.process else {
+        let Some(p) = state.process.as_mut() else {
             return;
         };
+        p.gone = true;
         let after_reply = !p.in_flight;
         self.read(state, false, after_reply);
         if let Some(p) = state.process.take() {
@@ -269,8 +328,7 @@ impl LlvmChild {
         let (file, header, records) = loop {
             match read_profile(&path) {
                 Ok(read) => break read,
-                Err(Unread::Incomplete(why)) if wait && Instant::now() < deadline => {
-                    let _ = why;
+                Err(Unread::Incomplete(_)) if wait && Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(1));
                 },
                 Err(unread) => return Err(unread),
@@ -278,7 +336,9 @@ impl LlvmChild {
         };
         match &state.layout {
             None => {
-                state.model = Arc::new(self.build_model(&records, &mut state.notes));
+                let mut notes = Vec::new();
+                state.model = Arc::new(self.build_model(&records, &mut notes));
+                state.model_notes = notes;
                 state.range = 0..header.counters as usize;
                 state.layout = Some((header, records));
             },
@@ -379,9 +439,10 @@ impl LlvmChild {
     }
 
     /// Read the current process's counters over the range and add what grew
-    /// since they were last read to what is pending: the input's, or with
-    /// `outside`, or when the process was sent no request yet, the run's.
-    /// `wait` for its profile when it has none yet.
+    /// since they were last read: to the run's with `outside` or when the
+    /// process was sent no request yet, else to what is pending for the
+    /// input. `wait` for its profile when it has none yet. A live process
+    /// with no request in flight is read once it is idle.
     fn read(&self, state: &mut State, wait: bool, outside: bool) {
         let Some(p) = state.process.as_ref() else {
             return;
@@ -390,15 +451,12 @@ impl LlvmChild {
             return;
         }
         let requested = p.requested;
+        let fresh = !requested && p.seen.is_none();
         if let Err(unread) = self.open(state, wait && !requested) {
             let why = match unread {
                 // Not written yet, and nothing it ran can be lost so far.
                 Unread::Incomplete(_) if !requested && !wait => return,
-                Unread::Incomplete(why) => {
-                    format!(
-                        "{why}: was it built with continuous-mode coverage (see `WorkerSpec::llvm_coverage`)?"
-                    )
-                },
+                Unread::Incomplete(why) => why,
                 Unread::Refused(why) if state.layout.is_none() => {
                     let why = format!("the worker's profile is not read: {why}");
                     state.refused = Some(why.clone());
@@ -414,9 +472,8 @@ impl LlvmChild {
         if range.is_empty() {
             return;
         }
-        let first_read = state.process.as_ref().is_some_and(|p| p.seen.is_none());
-        let settle = first_read && !requested && state.startup.is_none();
-        let now = match self.counters(state, &range, settle) {
+        self.await_idle(state, if fresh { STARTUP_WAIT } else { IDLE_WAIT });
+        let now = match self.counters(state, &range) {
             Ok(now) => now,
             Err(why) => {
                 self.lose(state, why);
@@ -424,12 +481,7 @@ impl LlvmChild {
             },
         };
         let p = state.process.as_mut().expect("checked above");
-        let base = match p.seen.take() {
-            Some(seen) => seen,
-            None if requested => startup_on(state.startup.as_ref(), &range),
-            None => vec![0; range.len()],
-        };
-        // A process that was sent no request ran only its startup.
+        let base = p.seen.take().unwrap_or_else(|| vec![0; range.len()]);
         let to = if requested && !outside { &mut state.pending } else { &mut state.outside };
         for (k, (now, base)) in now.iter().zip(&base).enumerate() {
             if now > base {
@@ -437,54 +489,72 @@ impl LlvmChild {
                 *slot = slot.saturating_add(now - base);
             }
         }
-        if settle {
-            state.startup = Some((range.clone(), now.clone()));
-        }
         state.process.as_mut().expect("checked above").seen = Some(now);
     }
 
-    /// The current process's counters over `range`; with `settle`, once two
-    /// reads a millisecond apart agree (for at most [`SETTLE`]).
-    fn counters(
-        &self,
-        state: &State,
-        range: &Range<usize>,
-        settle: bool,
-    ) -> Result<Vec<u64>, String> {
+    /// Wait, for at most `limit`, until the current process is idle: blocked
+    /// reading its next request. Not for a process that is gone or has a
+    /// request in flight, nor once processes could not be seen idle.
+    fn await_idle(&self, state: &mut State, limit: Duration) {
+        let Some(p) = state.process.as_ref() else {
+            return;
+        };
+        if p.gone || p.in_flight || state.unwatched.is_some() {
+            return;
+        }
+        let pid = p.pid;
+        let deadline = Instant::now() + limit;
+        let mut pause = Duration::from_micros(20);
+        let why = loop {
+            match activity(pid) {
+                Activity::Waiting | Activity::Gone => return,
+                Activity::Busy if Instant::now() < deadline => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(1));
+                },
+                Activity::Busy => {
+                    break format!(
+                        "worker process {pid} was not idle (blocked reading its next request) \
+                         within {} ms",
+                        limit.as_millis()
+                    );
+                },
+                Activity::Unknown(why) => {
+                    break format!("whether worker process {pid} is idle cannot be seen: {why}");
+                },
+            }
+        };
+        let why = format!(
+            "{why}; its counters, and later processes', are read without waiting from now on, \
+             so what a process runs after a reply may be the run's instead of the input's"
+        );
+        state.unwatched = Some(why.clone());
+        state.note(why);
+    }
+
+    /// The current process's counters over `range`.
+    fn counters(&self, state: &State, range: &Range<usize>) -> Result<Vec<u64>, String> {
         let p = state.process.as_ref().expect("a process");
         let (Some(file), Some(header)) = (&p.file, &p.header) else {
             return Err("its profile is not open".to_string());
         };
-        let read = || -> Result<Vec<u64>, String> {
-            let mut bytes = vec![0u8; range.len() * 8];
-            file.read_exact_at(&mut bytes, header.counter_offset(range.start)).map_err(|e| {
-                format!("the profile of worker process {} could not be read: {e}", p.pid)
-            })?;
-            Ok(bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect())
-        };
-        let mut now = read()?;
-        if settle {
-            let deadline = Instant::now() + SETTLE;
-            while Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-                let again = read()?;
-                if again == now {
-                    break;
-                }
-                now = again;
-            }
-        }
-        Ok(now)
+        let mut bytes = vec![0u8; range.len() * 8];
+        file.read_exact_at(&mut bytes, header.counter_offset(range.start))
+            .map_err(|e| format!("its profile could not be read: {e}"))?;
+        Ok(bytes.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect())
     }
 
     /// The current process's profile can no longer be read: the input it is
-    /// serving, and any later one it serves, is missing.
+    /// serving, if it was sent one, is missing, and so is any later one it
+    /// is sent.
     fn lose(&self, state: &mut State, why: String) {
         let p = state.process.as_mut().expect("a process");
         let why = format!("worker process {}: {why}", p.pid);
         p.lost = Some(why.clone());
-        state.notes.push(why.clone());
-        state.missing.get_or_insert(why);
+        if p.in_flight || p.this_case {
+            state.missing.get_or_insert(why.clone());
+        }
+        state.note(why);
     }
 }
 
@@ -499,23 +569,71 @@ fn clamp(window: &Range<usize>, counters: usize) -> Range<usize> {
     window.start.min(counters)..window.end.min(counters)
 }
 
-/// The startup counters over `range`: what the first process had run before
-/// its first request, 0 where that is not known.
-fn startup_on(startup: Option<&(Range<usize>, Vec<u64>)>, range: &Range<usize>) -> Vec<u64> {
-    range
-        .clone()
-        .map(|i| {
-            startup
-                .and_then(|(at, values)| i.checked_sub(at.start).and_then(|k| values.get(k)))
-                .copied()
-                .unwrap_or(0)
-        })
-        .collect()
+/// What a process is doing, as far as reading its counters goes.
+enum Activity {
+    /// Blocked reading its standard input, or polling.
+    Waiting,
+    /// Running, or blocked in something else.
+    Busy,
+    /// Exited.
+    Gone,
+    /// It cannot be seen, and why.
+    Unknown(String),
+}
+
+/// The system calls a process waiting for its next request blocks in: a read
+/// of its standard input (descriptor 0), or a poll of any.
+fn waiting(call: &str) -> bool {
+    let mut words = call.split_whitespace();
+    let Some(Ok(number)) = words.next().map(str::parse::<libc::c_long>) else {
+        return false;
+    };
+    let first = words.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
+    let reads =
+        [libc::SYS_read, libc::SYS_readv, libc::SYS_pread64, libc::SYS_preadv, libc::SYS_recvfrom];
+    #[cfg(target_arch = "x86_64")]
+    let polls: &[libc::c_long] = &[
+        libc::SYS_ppoll,
+        libc::SYS_pselect6,
+        libc::SYS_epoll_pwait,
+        libc::SYS_epoll_pwait2,
+        libc::SYS_poll,
+        libc::SYS_select,
+        libc::SYS_epoll_wait,
+    ];
+    #[cfg(not(target_arch = "x86_64"))]
+    let polls: &[libc::c_long] =
+        &[libc::SYS_ppoll, libc::SYS_pselect6, libc::SYS_epoll_pwait, libc::SYS_epoll_pwait2];
+    (reads.contains(&number) && first == Some(0)) || polls.contains(&number)
+}
+
+/// What process `pid` is doing, from `/proc/<pid>/syscall`.
+fn activity(pid: u32) -> Activity {
+    match std::fs::read_to_string(format!("/proc/{pid}/syscall")) {
+        Ok(call) if waiting(&call) => Activity::Waiting,
+        Ok(_) => Activity::Busy,
+        Err(e) => {
+            // A zombie's system call cannot be read either.
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Err(_) => Activity::Gone,
+                Ok(stat) => {
+                    let state =
+                        stat.rsplit_once(')').and_then(|(_, rest)| rest.trim().chars().next());
+                    if matches!(state, Some('Z' | 'X')) {
+                        Activity::Gone
+                    } else {
+                        Activity::Unknown(format!("/proc/{pid}/syscall: {e}"))
+                    }
+                },
+            }
+        },
+    }
 }
 
 /// The profile at `path`, when it is complete: opened without following a
 /// link and without blocking, a regular file, its header and records read
-/// and checked.
+/// and checked. A link or another kind of file is refused; a file that is
+/// missing, short or cannot be opened now is incomplete.
 fn read_profile(path: &Path) -> Result<(File, Header, Vec<Record>), Unread> {
     let file = match std::fs::OpenOptions::new()
         .read(true)
@@ -524,11 +642,19 @@ fn read_profile(path: &Path) -> Result<(File, Header, Vec<Record>), Unread> {
     {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(Unread::Incomplete(format!("{} does not exist", path.display())));
+            return Err(Unread::Incomplete(format!(
+                "{} does not exist: was the worker built with continuous-mode coverage (see \
+                 `WorkerSpec::llvm_coverage`)?",
+                path.display()
+            )));
         },
-        Err(e) => return Err(Unread::Refused(format!("{}: {e}", path.display()))),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(Unread::Refused(format!("{}: {e}", path.display())));
+        },
+        Err(e) => return Err(Unread::Incomplete(format!("{}: {e}", path.display()))),
     };
-    let meta = file.metadata().map_err(|e| Unread::Refused(e.to_string()))?;
+    let meta =
+        file.metadata().map_err(|e| Unread::Incomplete(format!("{}: {e}", path.display())))?;
     if !meta.file_type().is_file() {
         return Err(Unread::Refused(format!("{} is not a regular file", path.display())));
     }
@@ -576,7 +702,7 @@ impl CoverageSource for LlvmChild {
     fn model(&self) -> Arc<Model> {
         let mut state = self.lock();
         if state.layout.is_none() {
-            self.read(&mut state, true, false);
+            self.read(&mut state, true, true);
         }
         Arc::clone(&state.model)
     }
@@ -585,6 +711,7 @@ impl CoverageSource for LlvmChild {
         let mut state = self.lock();
         state.pending.clear();
         state.outside.clear();
+        state.in_case = false;
         state.missing = None;
         state.notes.clear();
     }
@@ -603,8 +730,8 @@ impl CoverageSource for LlvmChild {
         // What grew over the old range is pending; the new one is read from now.
         self.read(&mut state, false, false);
         state.range = window.clone();
-        let fresh = state.process.as_ref().is_some_and(|p| p.file.is_some() && p.lost.is_none());
-        let now = if fresh { self.counters(&state, &window, false).ok() } else { None };
+        let open = state.process.as_ref().is_some_and(|p| p.file.is_some() && p.lost.is_none());
+        let now = if open { self.counters(&state, &window).ok() } else { None };
         if let Some(p) = state.process.as_mut() {
             p.seen = now;
         }
@@ -618,15 +745,18 @@ impl CoverageSource for LlvmChild {
             let slot = outside.entry(counter).or_insert(0);
             *slot = slot.saturating_add(n);
         }
-        let outside = Delta::new(outside);
-        state.missing =
-            state.refused.clone().or_else(|| state.process.as_ref().and_then(|p| p.lost.clone()));
-        outside
+        state.in_case = true;
+        state.missing = state.refused.clone();
+        if let Some(p) = state.process.as_mut() {
+            p.this_case = false;
+        }
+        Delta::new(outside)
     }
 
     fn end_case(&self) -> CaseCoverage {
         let mut state = self.lock();
         self.read(&mut state, false, false);
+        state.in_case = false;
         let hits = Delta::new(std::mem::take(&mut state.pending));
         match state.missing.take() {
             Some(why) => CaseCoverage::Missing(why),
@@ -641,7 +771,7 @@ impl CoverageSource for LlvmChild {
 
     fn health(&self) -> Vec<String> {
         let state = self.lock();
-        state.refused.iter().chain(&state.notes).cloned().collect()
+        state.refused.iter().chain(&state.model_notes).chain(&state.notes).cloned().collect()
     }
 }
 
@@ -989,6 +1119,75 @@ mod tests {
         assert_eq!(delta, alone);
     }
 
+    /// Whether `delta` ran any counter of the function whose name ends with `name`.
+    fn ran(model: &Model, delta: &Delta, name: &str) -> bool {
+        let f = model.functions().iter().find(|f| f.name.ends_with(name)).unwrap();
+        let mut values = Vec::new();
+        delta.fill(&f.counters, &mut values) && values.iter().any(|&n| n > 0)
+    }
+
+    /// What the child runs after its reply, before it reads the next request, is the
+    /// input's, however long it takes: the counters are read once it is idle.
+    #[test]
+    fn what_runs_after_a_reply_is_the_inputs() {
+        let Some(child) = child() else {
+            return;
+        };
+        let (mut worker, source) = spawn(child, Restart::AfterWorkerFailure);
+        let model = source.model();
+        let deltas = cases(&mut worker, &*source, &["after", "zzz"]);
+        assert!(ran(&model, &deltas[0], "after_reply"), "the input's: {:?}", source.health());
+        assert!(!ran(&model, &deltas[1], "after_reply"));
+        assert!(!ran(&model, &source.begin_case(), "after_reply"));
+        source.end_case();
+        assert!(source.health().is_empty(), "{:?}", source.health());
+    }
+
+    /// A request the worker retries on a fresh process, as the first one failed with
+    /// it in flight after answering others, is counted once: what the first process
+    /// ran of it is the run's.
+    #[test]
+    fn a_retried_request_is_counted_once() {
+        let Some(child) = child() else {
+            return;
+        };
+        let (mut worker, source) = spawn(child, Restart::AfterWorkerFailure);
+        let alone = cases(&mut worker, &*source, &["zzz"]).remove(0);
+        cases(&mut worker, &*source, &["arm"]);
+        let retried = cases(&mut worker, &*source, &["zzz"]).remove(0);
+        assert_eq!(worker.stats().spawns, 2, "the request was retried on a fresh process");
+        assert_eq!(retried, alone);
+    }
+
+    /// A process whose profile can no longer be read makes the inputs it serves
+    /// missing, and no other: not those a fresh process serves after it.
+    #[test]
+    fn only_inputs_a_lost_process_serves_are_missing() {
+        let Some(child) = child() else {
+            return;
+        };
+        let truncate = |source: &LlvmChild| {
+            let pid = source.lock().process.as_ref().unwrap().pid;
+            std::fs::OpenOptions::new().write(true).open(source.path_of(pid)).unwrap().set_len(0)
+        };
+        let (mut fresh, source) = spawn(child, Restart::EveryCase);
+        let llvm = fresh.llvm_source().unwrap();
+        cases(&mut fresh, &*source, &["zzz"]);
+        truncate(&llvm).unwrap();
+        let after = cases(&mut fresh, &*source, &["zzz"]);
+        assert!(!after[0].is_empty(), "a fresh process served it");
+        assert!(source.health().iter().any(|n| n.contains("could not be read")));
+
+        let (mut warm, source) = spawn(child, Restart::AfterWorkerFailure);
+        let llvm = warm.llvm_source().unwrap();
+        cases(&mut warm, &*source, &["zzz"]);
+        truncate(&llvm).unwrap();
+        source.begin_case();
+        warm.call_line(&request("zzz")).unwrap();
+        let CaseCoverage::Missing(why) = source.end_case() else { panic!("not missing") };
+        assert!(why.contains("could not be read"), "{why}");
+    }
+
     /// A profile of a version not in the table is refused, with a note, and every
     /// input's coverage is missing; a binary that does not write a profile is lost
     /// the same way.
@@ -999,8 +1198,8 @@ mod tests {
         let mut bytes = vec![0u8; 19 * 8];
         bytes[..8].copy_from_slice(&0xff6c_7072_6f66_7281u64.to_le_bytes());
         bytes[8] = 12;
-        std::fs::write(source.path_of(1), &bytes).unwrap();
         source.starting();
+        std::fs::write(source.path_of(1), &bytes).unwrap();
         source.started(1);
         source.start_run();
         assert!(source.model().functions().is_empty());
