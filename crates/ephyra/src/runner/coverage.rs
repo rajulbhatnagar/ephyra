@@ -9,7 +9,7 @@ use std::{
     fmt::Debug,
 };
 
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 use {
     super::exec::{
         At,
@@ -17,9 +17,14 @@ use {
     },
     crate::{
         Source,
+        coverage::{
+            in_process,
+            model::Model,
+        },
         report::Location,
         source::mix,
     },
+    std::sync::Arc,
 };
 use {
     super::{
@@ -31,11 +36,15 @@ use {
     crate::Gen,
 };
 
-/// Per-run coverage state: the tracker, the fault-localization spectrum and
-/// the signature of the failure being localized.
-#[cfg(feature = "coverage")]
+/// Per-run coverage state: the model the run reads, the tracker, the
+/// fault-localization spectrum and the signature of the failure being
+/// localized.
+#[cfg(feature = "coverage-model")]
 #[derive(Default)]
 pub(super) struct CoverageState {
+    /// The model the tracker, spectrum, targets and grid were made from;
+    /// set whenever the tracker is.
+    pub(super) model: Option<Arc<Model>>,
     pub(super) tracker: Option<crate::coverage::tracker::Tracker>,
     pub(super) spectrum: Option<crate::coverage::locate::Spectrum>,
     pub(super) targets: Option<crate::coverage::targets::Targets>,
@@ -43,10 +52,10 @@ pub(super) struct CoverageState {
     pub(super) signature: Option<Signature>,
 }
 
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 impl CoverageState {
-    pub(super) fn begin(&self) -> Option<crate::coverage::Snapshot> {
-        self.tracker.as_ref().and_then(|t| t.begin())
+    pub(super) fn begin(&self) -> Option<in_process::Before> {
+        self.tracker.as_ref().and_then(|t| in_process::begin(t.window()))
     }
 
     /// Record what an input did: whether it reached new coverage and, when
@@ -55,27 +64,31 @@ impl CoverageState {
     /// do not.
     pub(super) fn end(
         &mut self,
-        before: Option<crate::coverage::Snapshot>,
+        before: Option<in_process::Before>,
         result: &Result<Outcome, PanicInfo>,
         want_lines: bool,
     ) -> Covered {
-        let (Some(tracker), Some(before)) = (self.tracker.as_mut(), before) else {
+        let (Some(model), Some(tracker), Some(before)) =
+            (self.model.as_deref(), self.tracker.as_mut(), before)
+        else {
             return Covered::default();
         };
-        let observation = tracker.end(&before);
-        let target_hit =
-            self.targets.as_mut().is_some_and(|t| t.observe(&observation.delta, tracker.inputs()));
+        let observation = tracker.observe(in_process::end(before, tracker.window()));
+        let target_hit = self
+            .targets
+            .as_mut()
+            .is_some_and(|t| t.observe(model, &observation.delta, tracker.inputs()));
         if let Some(grid) = self.grid.as_mut() {
-            grid.observe(&observation.delta, tracker.selected());
+            grid.observe(model, &observation.delta, tracker.selected());
         }
         let lines = want_lines
-            .then(|| crate::coverage::lines_hit(&observation.delta, tracker.selected()))
+            .then(|| crate::coverage::lines_hit(model, &observation.delta, tracker.selected()))
             .flatten();
         if let Some(spectrum) = self.spectrum.as_mut() {
             match Signature::of(result) {
                 None => {
                     if matches!(result, Ok(Outcome::Pass)) {
-                        spectrum.observe(&observation.delta, false);
+                        spectrum.observe(model, &observation.delta, false);
                     }
                 },
                 Some(signature) => {
@@ -87,7 +100,7 @@ impl CoverageState {
                         },
                     };
                     if same {
-                        spectrum.observe(&observation.delta, true);
+                        spectrum.observe(model, &observation.delta, true);
                     }
                 },
             }
@@ -104,11 +117,11 @@ pub(super) struct Covered {
     pub(super) lines: Option<BTreeMap<String, Vec<u32>>>,
 }
 
-#[cfg(not(feature = "coverage"))]
+#[cfg(not(feature = "coverage-model"))]
 #[derive(Default)]
 pub(super) struct CoverageState {}
 
-#[cfg(not(feature = "coverage"))]
+#[cfg(not(feature = "coverage-model"))]
 impl CoverageState {
     pub(super) fn begin(&self) -> Option<()> {
         None
@@ -126,7 +139,7 @@ impl CoverageState {
 
 /// The crate a type was defined in, read off its `type_name`: the first
 /// path segment after any reference or pointer sigils.
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 pub(crate) fn crate_of(type_name: &str) -> &str {
     let bare = type_name
         .trim_start_matches(['&', '*', '<'])
@@ -136,7 +149,7 @@ pub(crate) fn crate_of(type_name: &str) -> &str {
     &bare[..end]
 }
 
-#[cfg(all(test, feature = "coverage"))]
+#[cfg(all(test, feature = "coverage-model"))]
 pub(super) fn crate_of_probe_name() -> &'static str {
     let probe = |x: i32| x;
     let _ = probe(0);
@@ -152,18 +165,18 @@ where
 {
     /// Whether coverage-guided search is on and coverage is being collected.
     pub(super) fn guided(&self) -> bool {
-        #[cfg(feature = "coverage")]
+        #[cfg(feature = "coverage-model")]
         {
             (self.config.coverage.guided || self.exec.coverage.targets.is_some())
                 && self.exec.coverage.tracker.is_some()
         }
-        #[cfg(not(feature = "coverage"))]
+        #[cfg(not(feature = "coverage-model"))]
         {
             false
         }
     }
 
-    #[cfg(feature = "coverage")]
+    #[cfg(feature = "coverage-model")]
     /// Start collecting coverage if configured and available. Returns the
     /// process-wide coverage lock, which the caller holds for the run.
     pub(super) fn enable_coverage(&mut self) -> Option<crate::coverage::Lease> {
@@ -171,19 +184,17 @@ where
         if !settings.enabled {
             return None;
         }
-        if !crate::coverage::available() {
+        if !in_process::available() {
             if settings.guided
                 || settings.profraw_dir.is_some()
                 || !settings.targets.is_empty()
                 || settings.html.is_some()
             {
-                self.report.warn(
-                    "coverage_unavailable",
-                    "coverage was requested but this binary is not instrumented; build with RUSTFLAGS=\"-C instrument-coverage\"",
-                );
+                self.report.warn("coverage_unavailable", in_process::UNAVAILABLE);
             }
             return None;
         }
+        let model = in_process::model()?;
         let property_type = std::any::type_name::<P>();
         let filter = if settings.filter.is_empty() {
             crate_of(property_type).to_string()
@@ -192,20 +203,20 @@ where
         };
         let own_crate =
             crate::coverage::tracker::normalize_filter(&filter) == crate_of(property_type);
-        let targets = self.resolve_targets();
+        let targets = self.resolve_targets(&model);
         let mut extra = targets.as_ref().map(|t| t.functions()).unwrap_or_default();
         // The property's own function is tracked whichever crate it lives
         // in, so the grid can point at it; it stays out of fault
         // localization, where it could only be noise.
-        let property_fns: Vec<usize> = crate::coverage::counters::Functions::get()
-            .all()
+        let property_fns: Vec<usize> = model
+            .functions()
             .iter()
             .enumerate()
             .filter(|(_, f)| crate::coverage::is_property_fn(&f.name, property_type))
             .map(|(i, _)| i)
             .collect();
         extra.extend(property_fns.iter().copied());
-        match crate::coverage::tracker::Tracker::new(&filter, &extra) {
+        match crate::coverage::tracker::Tracker::new(&model, &filter, &extra) {
             Some(tracker) => {
                 if let Some(warning) = crate::coverage::tracker::filter_warning(
                     tracker.filter(),
@@ -217,7 +228,8 @@ where
                 let guard = crate::coverage::lock();
                 self.exec.coverage.targets = targets;
                 if self.config.coverage.html.is_some() {
-                    self.exec.coverage.grid = crate::coverage::grid::Grid::new(&property_fns);
+                    self.exec.coverage.grid =
+                        crate::coverage::grid::Grid::new(&model, &property_fns);
                     if self.exec.coverage.grid.is_none() {
                         self.report.warn(
                             "coverage_html",
@@ -233,7 +245,7 @@ where
                         .filter(|i| !property_fns.contains(i))
                         .collect();
                     self.exec.coverage.spectrum =
-                        crate::coverage::locate::Spectrum::new(&code_under_test);
+                        crate::coverage::locate::Spectrum::new(&model, &code_under_test);
                     if self.exec.coverage.spectrum.is_none() {
                         self.report.warn(
                             "locate_unavailable",
@@ -242,6 +254,7 @@ where
                     }
                 }
                 self.exec.coverage.tracker = Some(tracker);
+                self.exec.coverage.model = Some(model);
                 // The test harness runs each test on a thread named after it;
                 // a plain binary runs on `main` and has no sibling tests.
                 let in_test_harness = std::thread::current().name().is_some_and(|n| n != "main");
@@ -268,9 +281,13 @@ where
         }
     }
 
-    /// The configured coverage targets (inline and from the file), resolved.
-    #[cfg(feature = "coverage")]
-    pub(super) fn resolve_targets(&mut self) -> Option<crate::coverage::targets::Targets> {
+    /// The configured coverage targets (inline and from the file), resolved
+    /// against `model`.
+    #[cfg(feature = "coverage-model")]
+    pub(super) fn resolve_targets(
+        &mut self,
+        model: &Model,
+    ) -> Option<crate::coverage::targets::Targets> {
         let mut targets = self.config.coverage.targets.clone();
         if let Some(path) = self.config.coverage.targets_file.clone() {
             match crate::config::load_targets(&path) {
@@ -284,7 +301,7 @@ where
         if targets.is_empty() {
             return None;
         }
-        match crate::coverage::targets::Targets::resolve(targets) {
+        match crate::coverage::targets::Targets::resolve(model, targets) {
             Some(resolved) => {
                 for target in resolved.unresolved() {
                     self.report.warn(
@@ -311,20 +328,21 @@ where
     /// from the passing ones, with the failure's panic site as a prior.
     /// `None` without a failure, or without coverage (`coverage` feature,
     /// instrumented build, [`Config::locate`](crate::Config::locate) on).
-    #[cfg(feature = "coverage")]
+    #[cfg(feature = "coverage-model")]
     pub fn suspects(&self) -> Option<crate::coverage::Locate> {
+        let model = self.exec.coverage.model.as_deref()?;
         let spectrum = self.exec.coverage.spectrum.as_ref()?;
         let found = self.pending.as_ref()?;
         let panic = match &found.result {
             Err(info) => info.location.as_ref().map(|l| (l.file.as_str(), l.line)),
             Ok(_) => None,
         };
-        Some(spectrum.rank(panic, self.config.locate.top))
+        Some(spectrum.rank(model, panic, self.config.locate.top))
     }
 
     /// Sharpen the spectrum around the minimal failing input and rank it,
     /// with the failure's panic site as a prior.
-    #[cfg(feature = "coverage")]
+    #[cfg(feature = "coverage-model")]
     pub(super) fn localize(
         &mut self,
         minimal: &G::Value,
@@ -355,16 +373,24 @@ where
             }
         }
         let panic = location.map(|l| (l.file.as_str(), l.line));
-        self.report.locate =
-            self.exec.coverage.spectrum.as_ref().map(|s| s.rank(panic, self.config.locate.top));
+        let model = self.exec.coverage.model.as_deref();
+        self.report.locate = self
+            .exec
+            .coverage
+            .spectrum
+            .as_ref()
+            .zip(model)
+            .map(|(s, model)| s.rank(model, panic, self.config.locate.top));
     }
 
     /// The coverage part of the report: the summary with its targets and
     /// warnings, the coverage grid page and the profile.
-    #[cfg(feature = "coverage")]
+    #[cfg(feature = "coverage-model")]
     pub(super) fn finish_coverage(&mut self) {
-        if let Some(tracker) = self.exec.coverage.tracker.take() {
-            let mut summary = tracker.summary();
+        if let (Some(tracker), Some(model)) =
+            (self.exec.coverage.tracker.take(), self.exec.coverage.model.clone())
+        {
+            let mut summary = tracker.summary(&model);
             if let Some(targets) = self.exec.coverage.targets.take() {
                 summary.targets = targets.outcomes();
                 for outcome in &summary.targets {
@@ -412,6 +438,7 @@ where
                     .map(|s| (s.debug.clone(), s.origin.to_string(), s.size))
                     .collect();
                 let html = grid.render(
+                    &model,
                     tracker.selected(),
                     &crate::coverage::grid::Facts {
                         property: &self.report.name,
@@ -438,10 +465,11 @@ where
             }
             self.report.coverage = Some(summary);
         }
+        #[cfg(feature = "coverage")]
         if let Some(dir) = &self.config.coverage.profraw_dir
             && crate::coverage::available()
         {
-            match crate::coverage::tracker::write_profraw(dir, &self.report.name) {
+            match in_process::write_profraw(dir, &self.report.name) {
                 Ok(path) => self.report.profraw = Some(path),
                 Err(e) => {
                     self.report.warn(

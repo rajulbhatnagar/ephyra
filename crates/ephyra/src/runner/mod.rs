@@ -31,7 +31,7 @@ use {
     rand_core::SeedableRng,
 };
 
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 pub(crate) use self::coverage::crate_of;
 pub use self::{
     exec::{
@@ -271,7 +271,7 @@ pub struct Run<G: Gen, P> {
     #[cfg(feature = "json")]
     appended: HashSet<crate::config::ReplayPoint>,
     /// Held while coverage is collected, so runs do not interleave.
-    #[cfg(feature = "coverage")]
+    #[cfg(feature = "coverage-model")]
     lease: Option<crate::coverage::Lease>,
 }
 
@@ -329,7 +329,7 @@ where
                 panicked: None,
             }
         });
-        #[cfg_attr(not(feature = "coverage"), allow(unused_mut))]
+        #[cfg_attr(not(feature = "coverage-model"), allow(unused_mut))]
         let mut run = Run {
             pool: Pool::new(config.target.pool_size, config.target.energy),
             seeds: HashMap::new(),
@@ -354,10 +354,10 @@ where
             remembered: None,
             #[cfg(feature = "json")]
             appended: HashSet::new(),
-            #[cfg(feature = "coverage")]
+            #[cfg(feature = "coverage-model")]
             lease: None,
         };
-        #[cfg(feature = "coverage")]
+        #[cfg(feature = "coverage-model")]
         {
             run.lease = run.enable_coverage();
             // Coverage setup can wait for another run to release the process-wide lock.
@@ -428,7 +428,7 @@ where
             self.report.search_error(error);
         }
         self.summarize();
-        #[cfg(feature = "coverage")]
+        #[cfg(feature = "coverage-model")]
         self.finish_coverage();
         health::assess(&mut self.report);
         #[cfg(feature = "json")]

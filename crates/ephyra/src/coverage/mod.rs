@@ -99,18 +99,35 @@
 //! it skips), and the spectrum then scores the true and the false arm of
 //! every condition separately; nothing else changes. Use it when a bug hides
 //! in a condition that is evaluated on every run but decided differently.
+//!
+//! # Features
+//!
+//! `coverage` is `coverage-model` plus the in-process reader of this
+//! binary's own counters and mapping (and its `object`, `miniz_oxide` and
+//! `rustc-demangle` dependencies). `coverage-model` alone builds what reads
+//! coverage (the tracker, the targets, fault localization, the grid and the
+//! coverage part of the report) without that reader; a run that asks for
+//! coverage then warns that it is unavailable and collects none.
 
+// The in-process items linked above exist only under `coverage`.
+#![cfg_attr(not(feature = "coverage"), allow(rustdoc::broken_intra_doc_links))]
+
+#[cfg(feature = "coverage")]
 pub(crate) mod counters;
 pub(crate) mod grid;
+pub(crate) mod in_process;
 pub(crate) mod locate;
+#[cfg(feature = "coverage")]
 pub(crate) mod mapping;
+pub(crate) mod model;
+#[cfg(feature = "coverage")]
 #[cfg_attr(not(ephyra_instrumented), allow(dead_code))]
 mod names;
 pub(crate) mod targets;
 pub(crate) mod tracker;
 
 pub(crate) use {
-    counters::{
+    in_process::{
         Lease,
         lock,
     },
@@ -135,22 +152,25 @@ pub(crate) fn is_property_fn(name: &str, property_type: &str) -> bool {
         || (rest.starts_with("{closure#") && rest.ends_with('}') && !rest.contains("::"))
 }
 
+#[cfg(feature = "coverage")]
+pub use counters::{
+    Functions,
+    Snapshot,
+    available,
+    profraw_image,
+    snapshot,
+    suppress_default_dump,
+};
 pub use {
-    counters::{
-        Delta,
-        Function,
-        Functions,
-        Snapshot,
-        available,
-        profraw_image,
-        snapshot,
-        suppress_default_dump,
-    },
     locate::{
         Confidence,
         Locate,
         Scores,
         Suspect,
+    },
+    model::{
+        Delta,
+        Function,
     },
     targets::TargetOutcome,
     tracker::Summary,

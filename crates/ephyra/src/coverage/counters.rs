@@ -5,46 +5,18 @@
 
 use std::{
     ops::Range,
-    sync::{
-        Condvar,
-        Mutex,
-        OnceLock,
-    },
+    sync::OnceLock,
+};
+
+use super::model::{
+    Delta,
+    Function,
 };
 
 /// Whether this binary was built with `-C instrument-coverage` and the
 /// profile runtime is linked in.
 pub fn available() -> bool {
     cfg!(ephyra_instrumented)
-}
-
-static HELD: Mutex<bool> = Mutex::new(false);
-static FREED: Condvar = Condvar::new();
-
-/// Holds the process-wide coverage lock; dropping it releases the lock.
-/// Unlike a `MutexGuard` it may move between threads, so a [`Run`](crate::Run)
-/// can own one.
-#[derive(Debug)]
-pub(crate) struct Lease(());
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *held = false;
-        FREED.notify_one();
-    }
-}
-
-/// The process-wide lock coverage-using phases hold so that ephyra's own
-/// runs do not pollute each other's deltas. Other test threads are not
-/// stopped by it; run with `RUST_TEST_THREADS=1` for exact attribution.
-pub(crate) fn lock() -> Lease {
-    let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    while *held {
-        held = FREED.wait(held).unwrap_or_else(|poisoned| poisoned.into_inner());
-    }
-    *held = true;
-    Lease(())
 }
 
 /// The counter section (or a window of it) at one moment.
@@ -81,68 +53,8 @@ impl Snapshot {
             .filter(|(_, (before, after))| after > before)
             .map(|(index, (before, after))| (self.offset + index, after - before))
             .collect();
-        Delta { hits }
+        Delta::from_sorted(hits)
     }
-}
-
-/// Counters that increased between two snapshots, as `(index, increment)`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Delta {
-    hits: Vec<(usize, u64)>,
-}
-
-impl Delta {
-    /// The counters hit, with how many times each was incremented.
-    pub fn hits(&self) -> &[(usize, u64)] {
-        &self.hits
-    }
-
-    /// Whether any counter was hit.
-    pub fn is_empty(&self) -> bool {
-        self.hits.is_empty()
-    }
-
-    /// Whether the counter at `index` was hit.
-    pub fn touches(&self, index: usize) -> bool {
-        self.hits.binary_search_by_key(&index, |(i, _)| *i).is_ok()
-    }
-
-    /// Restrict to counters inside `range`.
-    pub fn within(&self, range: &Range<usize>) -> Delta {
-        Delta { hits: self.hits.iter().copied().filter(|(i, _)| range.contains(i)).collect() }
-    }
-
-    /// Set `values` to the increments of the counters in `range`, one slot
-    /// per counter; `false`, leaving `values` alone, when none was hit.
-    pub(crate) fn fill(&self, range: &Range<usize>, values: &mut Vec<u64>) -> bool {
-        let first = self.hits.partition_point(|(i, _)| *i < range.start);
-        if first >= self.hits.len() || self.hits[first].0 >= range.end {
-            return false;
-        }
-        values.clear();
-        values.resize(range.len(), 0);
-        for &(i, count) in &self.hits[first..] {
-            if i >= range.end {
-                break;
-            }
-            values[i - range.start] = count;
-        }
-        true
-    }
-}
-
-/// One instrumented function: its demangled name and the counters that
-/// belong to it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Function {
-    /// Demangled name, e.g. `my_crate::module::function`.
-    pub name: String,
-    /// Hash of the profile name, the key shared with the coverage mapping.
-    pub(crate) name_ref: u64,
-    /// Structural hash of the function, the other half of that key.
-    pub(crate) func_hash: u64,
-    /// Indices into a [`Snapshot`] of this function's counters.
-    pub counters: Range<usize>,
 }
 
 /// Keep the profile runtime from writing `default_<hash>_<pid>.profraw`
@@ -169,13 +81,19 @@ pub fn suppress_default_dump() {
 #[derive(Debug)]
 pub struct Functions {
     functions: Vec<Function>,
+    /// Per function, the profile name hash and the structural hash that
+    /// key it in the coverage mapping.
+    keys: Vec<(u64, u64)>,
 }
 
 impl Functions {
     /// The instrumented functions, or an empty list when uninstrumented.
     pub fn get() -> &'static Functions {
         static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
-        FUNCTIONS.get_or_init(|| Functions { functions: runtime::functions() })
+        FUNCTIONS.get_or_init(|| {
+            let (functions, keys) = runtime::functions().into_iter().unzip();
+            Functions { functions, keys }
+        })
     }
 
     /// All functions.
@@ -194,7 +112,12 @@ impl Functions {
 
     /// Functions touched by `delta`.
     pub fn reached<'a>(&'a self, delta: &'a Delta) -> impl Iterator<Item = &'a Function> + 'a {
-        self.functions.iter().filter(|f| delta.hits.iter().any(|(i, _)| f.counters.contains(i)))
+        self.functions.iter().filter(|f| delta.hits().iter().any(|(i, _)| f.counters.contains(i)))
+    }
+
+    /// The mapping keys of [`all`](Functions::all), in the same order.
+    pub(crate) fn keys(&self) -> &[(u64, u64)] {
+        &self.keys
     }
 }
 
@@ -307,7 +230,7 @@ mod runtime {
         }
     }
 
-    pub(super) fn functions() -> Vec<Function> {
+    pub(super) fn functions() -> Vec<(Function, (u64, u64))> {
         // SAFETY: the data and names sections are static, contiguous, and
         // laid out as documented in compiler-rt's InstrProfData.inc.
         let (records, names, counters_base) = unsafe {
@@ -343,14 +266,12 @@ mod runtime {
                 || format!("<unknown {name_ref:#x}>"),
                 |n| super::super::names::pretty(n),
             );
-            functions.push(Function {
-                name,
-                name_ref,
-                func_hash,
-                counters: start..start + num_counters,
-            });
+            functions.push((
+                Function { name, counters: start..start + num_counters },
+                (name_ref, func_hash),
+            ));
         }
-        functions.sort_by_key(|f| f.counters.start);
+        functions.sort_by_key(|(f, _)| f.counters.start);
         functions
     }
 }
@@ -365,7 +286,7 @@ mod runtime {
         None
     }
 
-    pub(super) fn functions() -> Vec<Function> {
+    pub(super) fn functions() -> Vec<(Function, (u64, u64))> {
         Vec::new()
     }
 

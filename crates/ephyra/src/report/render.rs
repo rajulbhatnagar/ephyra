@@ -190,7 +190,7 @@ impl fmt::Display for Report {
         if let Some(causality) = &self.causality {
             write_causality(f, causality)?;
         }
-        #[cfg(feature = "coverage")]
+        #[cfg(feature = "coverage-model")]
         if let Some(coverage) = &self.coverage {
             coverage.write_report(f)?;
         }
@@ -200,7 +200,7 @@ impl fmt::Display for Report {
         if let Some(page) = &self.coverage_html {
             writeln!(f, "  coverage grid written to {}", page.display())?;
         }
-        #[cfg(feature = "coverage")]
+        #[cfg(feature = "coverage-model")]
         if let Some(locate) = &self.locate {
             locate.write_report(f)?;
         }

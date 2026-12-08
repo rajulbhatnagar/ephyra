@@ -65,7 +65,7 @@ const CHAIN: usize = 1_000;
 /// The configuration a checker runs with: the coverage filter defaults to
 /// the crate that authored `support`, not to ephyra's own closures.
 pub(crate) fn authored_by<S>(config: &Config, support: &S) -> Config {
-    #[cfg(feature = "coverage")]
+    #[cfg(feature = "coverage-model")]
     {
         let mut config = config.clone();
         if config.coverage.filter.is_empty() {
@@ -74,7 +74,7 @@ pub(crate) fn authored_by<S>(config: &Config, support: &S) -> Config {
         }
         config
     }
-    #[cfg(not(feature = "coverage"))]
+    #[cfg(not(feature = "coverage-model"))]
     {
         let _ = support;
         config.clone()

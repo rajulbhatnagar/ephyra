@@ -9,11 +9,10 @@
 use std::collections::BTreeMap;
 
 use super::{
-    counters::{
+    model::{
         Delta,
-        Functions,
+        Model,
     },
-    mapping::Mapping,
     targets::TargetOutcome,
 };
 
@@ -29,9 +28,8 @@ pub(crate) struct Facts<'a> {
 
 /// Per-line accumulation over a run for the tracked functions, which
 /// [`observe`](Grid::observe) and [`render`](Grid::render) take as indices
-/// into [`Functions::all`].
+/// into [`Model::functions`], with the model the grid was made for.
 pub(crate) struct Grid {
-    mapping: &'static Mapping,
     /// The property's own functions, for the page to point at one.
     property_fns: Vec<usize>,
     /// Inputs that entered each selected function.
@@ -41,10 +39,10 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
-    /// Start accumulating; `None` without a mapping.
-    pub fn new(property_fns: &[usize]) -> Option<Grid> {
+    /// Start accumulating; `None` when `model` has no source map.
+    pub fn new(model: &Model, property_fns: &[usize]) -> Option<Grid> {
+        model.map()?;
         Some(Grid {
-            mapping: Mapping::get()?,
             property_fns: property_fns.to_vec(),
             entered: BTreeMap::new(),
             lines: BTreeMap::new(),
@@ -52,14 +50,14 @@ impl Grid {
     }
 
     /// Fold one input's counter delta in.
-    pub fn observe(&mut self, delta: &Delta, selected: &[usize]) {
-        let all = Functions::get().all();
+    pub fn observe(&mut self, model: &Model, delta: &Delta, selected: &[usize]) {
+        let all = model.functions();
         let mut values = Vec::new();
         for &fi in selected {
             if !delta.fill(&all[fi].counters, &mut values) {
                 continue;
             }
-            let Some(mapped) = self.mapping.function(all[fi].name_ref, all[fi].func_hash) else {
+            let Some(mapped) = model.mapped(fi) else {
                 continue;
             };
             *self.entered.entry(fi).or_default() += 1;
@@ -76,13 +74,15 @@ impl Grid {
     /// Render the page. `samples` are `(debug, origin, size)`.
     pub fn render(
         &self,
+        model: &Model,
         selected: &[usize],
         facts: &Facts<'_>,
         targets: &[TargetOutcome],
         samples: &[(String, String, usize)],
     ) -> String {
         use serde_json::json;
-        let all = Functions::get().all();
+        let all = model.functions();
+        let map_files = model.map().map_or(&[][..], |m| m.files());
         let property_fn = self
             .property_fns
             .iter()
@@ -97,7 +97,7 @@ impl Grid {
         let mut reached = 0usize;
         for &fi in selected {
             let function = &all[fi];
-            let Some(mapped) = self.mapping.function(function.name_ref, function.func_hash) else {
+            let Some(mapped) = model.mapped(fi) else {
                 continue;
             };
             // The lines the function owns, grouped by file (macro
@@ -129,7 +129,7 @@ impl Grid {
         let files_json: Vec<serde_json::Value> = files
             .iter()
             .map(|(&file, functions)| {
-                let path = self.mapping.files[file].as_str();
+                let path = map_files[file].as_str();
                 json!({
                     "path": path,
                     "display": super::display_path(path),
@@ -141,9 +141,7 @@ impl Grid {
         let targets_json: Vec<serde_json::Value> = targets
             .iter()
             .map(|t| {
-                let file_idx = self
-                    .mapping
-                    .files
+                let file_idx = map_files
                     .iter()
                     .enumerate()
                     .find(|(_, f)| super::locate::same_file(f, &t.target.file))
