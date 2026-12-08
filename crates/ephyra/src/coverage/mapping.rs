@@ -10,139 +10,23 @@
 //! read from the running executable with the `object` crate because they are
 //! not loaded into memory on ELF. Format versions 4 to 7 are understood.
 
-use std::{
-    collections::{
-        BTreeMap,
-        HashMap,
-    },
-    sync::OnceLock,
-};
+use std::collections::HashMap;
 
 use object::{
     Object,
     ObjectSection,
 };
 
-/// A counter reference as stored in a region or an expression.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Counter {
-    /// Always zero.
-    Zero,
-    /// The function's counter with this index.
-    Ref(u32),
-    /// The sum of the expression with this index.
-    Add(u32),
-    /// The difference of the expression with this index.
-    Sub(u32),
-}
+use super::model::{
+    Counter,
+    Kind,
+    MappedFunction,
+    Region,
+    SourceMap,
+};
 
-/// What a region stands for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    /// Code with a count.
-    Code,
-    /// A branch with a true count and a false count (nightly
-    /// `-Z coverage-options=branch`).
-    Branch,
-    /// A gap between statements; carries a count but is not code.
-    Gap,
-    /// Code the compiler skipped.
-    Skipped,
-    /// A macro expansion into another file.
-    Expansion,
-    /// An MC/DC decision.
-    Decision,
-}
-
-/// One source region of a function.
-#[derive(Clone, Debug)]
-pub(crate) struct Region {
-    pub kind: Kind,
-    /// Index into [`Mapping::files`].
-    pub file: usize,
-    pub start_line: u32,
-    pub start_col: u32,
-    pub end_line: u32,
-    pub end_col: u32,
-    /// The region's count (the true count of a branch).
-    pub counter: Counter,
-    /// The false count of a branch, else `Zero`.
-    pub false_counter: Counter,
-}
-
-/// A function's mapping, keyed in [`Mapping`] by the profile name hash and
-/// the structural hash shared with the profile data record.
-#[derive(Clone, Debug)]
-pub(crate) struct MappedFunction {
-    /// Expression operands; whether an expression adds or subtracts is
-    /// carried by the [`Counter`] that refers to it.
-    pub expressions: Vec<(Counter, Counter)>,
-    pub regions: Vec<Region>,
-}
-
-impl MappedFunction {
-    /// Evaluate a counter over the function's counter values.
-    pub fn eval(&self, counter: Counter, values: &[u64]) -> u64 {
-        self.eval_at(counter, values, 0)
-    }
-
-    /// The count of every line the function's code covers, as
-    /// `(file, line) -> count`, following llvm-cov: a line takes the count
-    /// of the innermost region containing it, so a line inside an untaken
-    /// branch reads 0 even though the enclosing function ran. Branch
-    /// regions contribute both arms.
-    pub fn line_counts(&self, values: &[u64]) -> BTreeMap<(usize, u32), u64> {
-        // (count, region span in lines, region span in columns) per line;
-        // a smaller span wins.
-        let mut lines: BTreeMap<(usize, u32), (u64, u32, u32)> = BTreeMap::new();
-        for region in &self.regions {
-            let count = match region.kind {
-                Kind::Code => self.eval(region.counter, values),
-                Kind::Branch => {
-                    self.eval(region.counter, values) + self.eval(region.false_counter, values)
-                },
-                _ => continue,
-            };
-            let span_lines = region.end_line.saturating_sub(region.start_line);
-            let span_cols = if span_lines == 0 {
-                region.end_col.saturating_sub(region.start_col)
-            } else {
-                u32::MAX
-            };
-            for line in region.start_line..=region.end_line {
-                let entry = lines.entry((region.file, line)).or_insert((count, u32::MAX, u32::MAX));
-                if (span_lines, span_cols) <= (entry.1, entry.2) {
-                    *entry = (count, span_lines, span_cols);
-                }
-            }
-        }
-        lines.into_iter().map(|(key, (count, _, _))| (key, count)).collect()
-    }
-
-    fn eval_at(&self, counter: Counter, values: &[u64], depth: usize) -> u64 {
-        if depth > 4096 {
-            return 0;
-        }
-        match counter {
-            Counter::Zero => 0,
-            Counter::Ref(i) => values.get(i as usize).copied().unwrap_or(0),
-            Counter::Add(i) | Counter::Sub(i) => {
-                let Some(&(l, r)) = self.expressions.get(i as usize) else {
-                    return 0;
-                };
-                let (l, r) =
-                    (self.eval_at(l, values, depth + 1), self.eval_at(r, values, depth + 1));
-                if matches!(counter, Counter::Add(_)) {
-                    l.saturating_add(r)
-                } else {
-                    l.saturating_sub(r)
-                }
-            },
-        }
-    }
-}
-
-/// The binary's coverage mapping.
+/// A binary's coverage mapping as parsed, keyed by the profile name hash
+/// and the structural hash shared with the profile data records.
 #[derive(Debug, Default)]
 pub(crate) struct Mapping {
     /// Every file name mentioned by any compilation unit.
@@ -152,20 +36,24 @@ pub(crate) struct Mapping {
 }
 
 impl Mapping {
-    /// The running executable's mapping, read once; `None` when the binary
-    /// carries no mapping sections or they cannot be parsed.
-    pub fn get() -> Option<&'static Mapping> {
-        static MAPPING: OnceLock<Option<Mapping>> = OnceLock::new();
-        MAPPING.get_or_init(|| read_current_exe().ok()).as_ref()
-    }
-
     /// The mapping of the function with these profile hashes.
+    #[cfg(test)]
     pub fn function(&self, name_ref: u64, func_hash: u64) -> Option<&MappedFunction> {
         self.index.get(&(name_ref, func_hash)).map(|&i| &self.functions[i])
     }
+
+    /// The source map of the functions with these `(name_ref, func_hash)`
+    /// keys, in order: each function gets the mapping recorded under its
+    /// key (the first, when the binary records one twice), or none.
+    pub fn into_source_map(self, keys: &[(u64, u64)]) -> SourceMap {
+        let of = keys.iter().map(|key| self.index.get(key).copied()).collect();
+        SourceMap::new(self.files, self.functions, of)
+    }
 }
 
-fn read_current_exe() -> Result<Mapping, String> {
+/// The running executable's mapping; an error when the binary carries no
+/// mapping sections or they cannot be parsed.
+pub(crate) fn read_current_exe() -> Result<Mapping, String> {
     let path = std::env::current_exe().map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
     let file = object::File::parse(&*bytes).map_err(|e| e.to_string())?;
@@ -529,26 +417,17 @@ mod tests {
     #[cfg(ephyra_instrumented)]
     #[test]
     fn the_test_binary_maps_its_instrumented_functions() {
-        let mapping = Mapping::get().expect("instrumented binaries carry a mapping");
-        let functions = super::super::Functions::get();
-        let joined = functions
-            .all()
-            .iter()
-            .filter(|f| mapping.function(f.name_ref, f.func_hash).is_some())
-            .count();
-        assert!(
-            joined * 10 >= functions.all().len() * 9,
-            "{joined} of {} joined",
-            functions.all().len()
-        );
+        let model = super::super::in_process::model().expect("the in-process model");
+        assert!(model.map().is_some(), "instrumented binaries carry a mapping");
+        let functions = model.functions();
+        let joined = (0..functions.len()).filter(|&i| model.mapped(i).is_some()).count();
+        assert!(joined * 10 >= functions.len() * 9, "{joined} of {} joined", functions.len());
         let this = functions
-            .all()
             .iter()
-            .find(|f| f.name.contains("mapping::parse"))
+            .position(|f| f.name.contains("mapping::parse"))
             .expect("this module is instrumented");
-        let mapped = mapping.function(this.name_ref, this.func_hash).unwrap();
-        assert!(
-            mapped.regions.iter().any(|r| mapping.files[r.file].ends_with("coverage/mapping.rs"))
-        );
+        let mapped = model.mapped(this).unwrap();
+        let files = model.map().unwrap().files();
+        assert!(mapped.regions.iter().any(|r| files[r.file].ends_with("coverage/mapping.rs")));
     }
 }

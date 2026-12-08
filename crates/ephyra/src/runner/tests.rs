@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 use super::coverage::{
     crate_of,
     crate_of_probe_name,
@@ -711,7 +711,9 @@ fn observation_files_follow_openpbtstats() {
     let discarded = cases.iter().find(|c| c["status"] == "gave_up").unwrap();
     assert_eq!(discarded["status_reason"], "four");
     #[cfg(feature = "coverage")]
-    if crate::coverage::available() && crate::coverage::locate::Spectrum::new(&[]).is_some() {
+    if crate::coverage::available()
+        && crate::coverage::in_process::model().is_some_and(|m| m.map().is_some())
+    {
         assert!(passed["coverage"].is_object(), "{passed}");
     } else {
         assert!(passed["coverage"].is_null(), "{passed}");
@@ -828,7 +830,7 @@ fn cover_labels_are_reported_and_warned() {
     assert!(report.to_string().contains("cover: always 100%, long 0%"), "{report}");
 }
 
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 #[test]
 fn the_default_coverage_filter_is_the_property_crate() {
     assert_eq!(crate_of("bst::main::{{closure}}"), "bst");
@@ -1006,11 +1008,11 @@ fn the_coverage_grid_is_written() {
     assert_eq!(data["targets"][0]["hits"], 0);
 }
 
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 #[test]
 fn coverage_summary_matches_the_build() {
     let report = check(&cfg(), gens::vec(gens::int(0..=9)), |v: Vec<i32>| v.len() <= 100);
-    if crate::coverage::available() {
+    if crate::coverage::in_process::available() {
         let coverage = report.coverage.as_ref().expect("coverage collected");
         assert!(coverage.functions_total > 0);
         assert_eq!(coverage.inputs, 64);
@@ -1026,7 +1028,7 @@ fn coverage_summary_matches_the_build() {
     let mut wants = cfg();
     wants.coverage.guided = true;
     let report = check(&wants, gens::vec(gens::int(0..=9)), |v: Vec<i32>| v.len() <= 100);
-    if crate::coverage::available() {
+    if crate::coverage::in_process::available() {
         assert!(report.target.is_some(), "guided search seeds the pool from novelty: {report}");
     } else {
         assert!(

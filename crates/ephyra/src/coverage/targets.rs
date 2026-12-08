@@ -11,14 +11,11 @@ use std::collections::{
 use crate::config::CoverageTarget;
 
 use super::{
-    counters::{
-        Delta,
-        Functions,
-    },
     locate::same_file,
-    mapping::{
+    model::{
+        Delta,
         Kind,
-        Mapping,
+        Model,
     },
 };
 
@@ -46,19 +43,19 @@ struct State {
     lines: Vec<(usize, usize, u32)>,
 }
 
-/// The configured targets, resolved against the mapping.
+/// The configured targets, resolved against a model's source map.
 pub(crate) struct Targets {
-    mapping: &'static Mapping,
     states: Vec<State>,
     /// Function index to the targets it belongs to.
     by_function: BTreeMap<usize, Vec<usize>>,
 }
 
 impl Targets {
-    /// Resolve targets to lines and functions; `None` without a mapping.
-    pub fn resolve(targets: Vec<CoverageTarget>) -> Option<Targets> {
-        let mapping = Mapping::get()?;
-        let all = Functions::get().all();
+    /// Resolve targets to lines and functions of `model`; `None` when it
+    /// has no source map.
+    pub fn resolve(model: &Model, targets: Vec<CoverageTarget>) -> Option<Targets> {
+        let mapping = model.map()?;
+        let all = model.functions();
         let mut states = Vec::with_capacity(targets.len());
         let mut by_function: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for target in targets {
@@ -74,7 +71,7 @@ impl Targets {
             };
             let target = &state.outcome.target;
             let files: Vec<usize> = mapping
-                .files
+                .files()
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| same_file(f, &target.file))
@@ -86,7 +83,7 @@ impl Targets {
             }
             let range = target.begin_line..=target.end_line;
             for (fi, function) in all.iter().enumerate() {
-                let Some(mapped) = mapping.function(function.name_ref, function.func_hash) else {
+                let Some(mapped) = model.mapped(fi) else {
                     continue;
                 };
                 let overlaps = mapped.regions.iter().any(|region| {
@@ -114,7 +111,7 @@ impl Targets {
             }
             states.push(state);
         }
-        Some(Targets { mapping, states, by_function })
+        Some(Targets { states, by_function })
     }
 
     /// The functions that own target lines, for the tracked set.
@@ -127,9 +124,10 @@ impl Targets {
         self.states.iter().filter(|s| s.outcome.functions.is_empty()).map(|s| &s.outcome.target)
     }
 
-    /// Note an input; returns whether it hit a target line.
-    pub fn observe(&mut self, delta: &Delta, input: u64) -> bool {
-        let all = Functions::get().all();
+    /// Note an input; returns whether it hit a target line. `model` is the
+    /// one the targets were resolved against.
+    pub fn observe(&mut self, model: &Model, delta: &Delta, input: u64) -> bool {
+        let all = model.functions();
         let mut entered: BTreeSet<usize> = BTreeSet::new();
         let mut hit: BTreeSet<usize> = BTreeSet::new();
         let mut values = Vec::new();
@@ -137,7 +135,7 @@ impl Targets {
             if !delta.fill(&all[fi].counters, &mut values) {
                 continue;
             }
-            let Some(mapped) = self.mapping.function(all[fi].name_ref, all[fi].func_hash) else {
+            let Some(mapped) = model.mapped(fi) else {
                 continue;
             };
             let counts = mapped.line_counts(&values);

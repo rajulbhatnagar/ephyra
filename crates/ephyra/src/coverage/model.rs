@@ -1,0 +1,381 @@
+// Unless explicitly stated otherwise all files in this repository are licensed under the MIT License.
+// This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026-Present Datadog, Inc.
+
+//! The coverage model: the instrumented functions, their counters and their
+//! source regions, as data owned by whoever reads them.
+//!
+//! The tracker, the targets, fault localization and the grid read a
+//! [`Model`] and the [`Delta`] of each input, and nothing else, so they
+//! work the same whatever produced the model. The in-process reader under
+//! the `coverage` feature builds one from the running binary's profile
+//! data and coverage mapping.
+
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+};
+
+/// Counters that increased between two snapshots, as `(index, increment)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Delta {
+    hits: Vec<(usize, u64)>,
+}
+
+impl Delta {
+    /// A delta from `(index, increment)` pairs sorted by index, each index
+    /// once and each increment nonzero.
+    #[cfg_attr(not(feature = "coverage"), allow(dead_code))]
+    pub(crate) fn from_sorted(hits: Vec<(usize, u64)>) -> Delta {
+        debug_assert!(hits.windows(2).all(|w| w[0].0 < w[1].0), "hits sorted by index");
+        Delta { hits }
+    }
+
+    /// The counters hit, with how many times each was incremented.
+    pub fn hits(&self) -> &[(usize, u64)] {
+        &self.hits
+    }
+
+    /// Whether any counter was hit.
+    pub fn is_empty(&self) -> bool {
+        self.hits.is_empty()
+    }
+
+    /// Whether the counter at `index` was hit.
+    pub fn touches(&self, index: usize) -> bool {
+        self.hits.binary_search_by_key(&index, |(i, _)| *i).is_ok()
+    }
+
+    /// Restrict to counters inside `range`.
+    pub fn within(&self, range: &Range<usize>) -> Delta {
+        Delta { hits: self.hits.iter().copied().filter(|(i, _)| range.contains(i)).collect() }
+    }
+
+    /// Set `values` to the increments of the counters in `range`, one slot
+    /// per counter; `false`, leaving `values` alone, when none was hit.
+    pub(crate) fn fill(&self, range: &Range<usize>, values: &mut Vec<u64>) -> bool {
+        let first = self.hits.partition_point(|(i, _)| *i < range.start);
+        if first >= self.hits.len() || self.hits[first].0 >= range.end {
+            return false;
+        }
+        values.clear();
+        values.resize(range.len(), 0);
+        for &(i, count) in &self.hits[first..] {
+            if i >= range.end {
+                break;
+            }
+            values[i - range.start] = count;
+        }
+        true
+    }
+}
+
+/// One instrumented function: its demangled name and the counters that
+/// belong to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Function {
+    /// Demangled name, e.g. `my_crate::module::function`.
+    pub name: String,
+    /// Indices of this function's counters in the model's counter space
+    /// (for the in-process reader, into a `Snapshot`).
+    pub counters: Range<usize>,
+}
+
+/// A counter reference as stored in a region or an expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "coverage"), allow(dead_code))]
+pub(crate) enum Counter {
+    /// Always zero.
+    Zero,
+    /// The function's counter with this index.
+    Ref(u32),
+    /// The sum of the expression with this index.
+    Add(u32),
+    /// The difference of the expression with this index.
+    Sub(u32),
+}
+
+/// What a region stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "coverage"), allow(dead_code))]
+pub(crate) enum Kind {
+    /// Code with a count.
+    Code,
+    /// A branch with a true count and a false count (nightly
+    /// `-Z coverage-options=branch`).
+    Branch,
+    /// A gap between statements; carries a count but is not code.
+    Gap,
+    /// Code the compiler skipped.
+    Skipped,
+    /// A macro expansion into another file.
+    Expansion,
+    /// An MC/DC decision.
+    Decision,
+}
+
+/// One source region of a function.
+#[derive(Clone, Debug)]
+pub(crate) struct Region {
+    pub kind: Kind,
+    /// Index into [`SourceMap::files`].
+    pub file: usize,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+    /// The region's count (the true count of a branch).
+    pub counter: Counter,
+    /// The false count of a branch, else `Zero`.
+    pub false_counter: Counter,
+}
+
+/// A function's source regions and the counter expressions they refer to.
+#[derive(Clone, Debug)]
+pub(crate) struct MappedFunction {
+    /// Expression operands; whether an expression adds or subtracts is
+    /// carried by the [`Counter`] that refers to it.
+    pub expressions: Vec<(Counter, Counter)>,
+    pub regions: Vec<Region>,
+}
+
+impl MappedFunction {
+    /// Evaluate a counter over the function's counter values.
+    pub fn eval(&self, counter: Counter, values: &[u64]) -> u64 {
+        self.eval_at(counter, values, 0)
+    }
+
+    /// The count of every line the function's code covers, as
+    /// `(file, line) -> count`, following llvm-cov: a line takes the count
+    /// of the innermost region containing it, so a line inside an untaken
+    /// branch reads 0 even though the enclosing function ran. Branch
+    /// regions contribute both arms.
+    pub fn line_counts(&self, values: &[u64]) -> BTreeMap<(usize, u32), u64> {
+        // (count, region span in lines, region span in columns) per line;
+        // a smaller span wins.
+        let mut lines: BTreeMap<(usize, u32), (u64, u32, u32)> = BTreeMap::new();
+        for region in &self.regions {
+            let count = match region.kind {
+                Kind::Code => self.eval(region.counter, values),
+                Kind::Branch => {
+                    self.eval(region.counter, values) + self.eval(region.false_counter, values)
+                },
+                _ => continue,
+            };
+            let span_lines = region.end_line.saturating_sub(region.start_line);
+            let span_cols = if span_lines == 0 {
+                region.end_col.saturating_sub(region.start_col)
+            } else {
+                u32::MAX
+            };
+            for line in region.start_line..=region.end_line {
+                let entry = lines.entry((region.file, line)).or_insert((count, u32::MAX, u32::MAX));
+                if (span_lines, span_cols) <= (entry.1, entry.2) {
+                    *entry = (count, span_lines, span_cols);
+                }
+            }
+        }
+        lines.into_iter().map(|(key, (count, _, _))| (key, count)).collect()
+    }
+
+    fn eval_at(&self, counter: Counter, values: &[u64], depth: usize) -> u64 {
+        if depth > 4096 {
+            return 0;
+        }
+        match counter {
+            Counter::Zero => 0,
+            Counter::Ref(i) => values.get(i as usize).copied().unwrap_or(0),
+            Counter::Add(i) | Counter::Sub(i) => {
+                let Some(&(l, r)) = self.expressions.get(i as usize) else {
+                    return 0;
+                };
+                let (l, r) =
+                    (self.eval_at(l, values, depth + 1), self.eval_at(r, values, depth + 1));
+                if matches!(counter, Counter::Add(_)) {
+                    l.saturating_add(r)
+                } else {
+                    l.saturating_sub(r)
+                }
+            },
+        }
+    }
+}
+
+/// Which source regions the model's functions stand for: the file names
+/// and, per function, its regions when they are known.
+#[derive(Debug, Default)]
+pub(crate) struct SourceMap {
+    /// Every file name a region refers to.
+    files: Vec<String>,
+    /// The parsed region sets; several functions may share one, and some
+    /// may belong to none.
+    bodies: Vec<MappedFunction>,
+    /// Per function of the model, in order, its entry in `bodies`.
+    of: Vec<Option<usize>>,
+}
+
+impl SourceMap {
+    /// A map over `files` whose function `i` has the regions `bodies[of[i]]`.
+    #[cfg_attr(not(feature = "coverage"), allow(dead_code))]
+    pub(crate) fn new(
+        files: Vec<String>,
+        bodies: Vec<MappedFunction>,
+        of: Vec<Option<usize>>,
+    ) -> SourceMap {
+        SourceMap { files, bodies, of }
+    }
+
+    /// Every file name a region refers to.
+    pub(crate) fn files(&self) -> &[String] {
+        &self.files
+    }
+}
+
+/// The coverage model: every instrumented function with its counters and,
+/// when the source mapping is known, its regions.
+#[derive(Debug, Default)]
+pub(crate) struct Model {
+    functions: Vec<Function>,
+    map: Option<SourceMap>,
+}
+
+impl Model {
+    /// A model over `functions`; `map` (with one entry per function) is
+    /// `None` when the source regions are unknown, which leaves the
+    /// targets, fault localization, the grid and per-input lines
+    /// unavailable while the tracker still works.
+    #[cfg_attr(not(feature = "coverage"), allow(dead_code))]
+    pub(crate) fn new(functions: Vec<Function>, map: Option<SourceMap>) -> Model {
+        assert!(
+            map.as_ref().is_none_or(|m| {
+                m.of.len() == functions.len() && m.of.iter().flatten().all(|&b| b < m.bodies.len())
+            }),
+            "a source map has one entry per function, each naming one of its region sets"
+        );
+        Model { functions, map }
+    }
+
+    /// The instrumented functions.
+    pub(crate) fn functions(&self) -> &[Function] {
+        &self.functions
+    }
+
+    /// The source map, or `None` when the regions are unknown.
+    pub(crate) fn map(&self) -> Option<&SourceMap> {
+        self.map.as_ref()
+    }
+
+    /// The regions of function `index` (into [`functions`](Model::functions)),
+    /// or `None` when the model has no source map or that function has no
+    /// regions in it.
+    pub(crate) fn mapped(&self, index: usize) -> Option<&MappedFunction> {
+        let map = self.map.as_ref()?;
+        map.of.get(index).copied().flatten().map(|b| &map.bodies[b])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use {
+        super::*,
+        crate::{
+            config::CoverageTarget,
+            coverage::{
+                lines_hit,
+                locate::Spectrum,
+                targets::Targets,
+                tracker::Tracker,
+            },
+        },
+    };
+
+    /// `my_crate::parse` (counters 0..2) runs lines 10 to 12 of
+    /// `/work/src/lib.rs`, line 11 under its second counter;
+    /// `my_crate::helper` (counter 2) has no regions.
+    fn model(mapped: bool) -> Model {
+        let code = |start_line, end_line, counter| {
+            Region {
+                kind: Kind::Code,
+                file: 0,
+                start_line,
+                start_col: 1,
+                end_line,
+                end_col: u32::MAX,
+                counter,
+                false_counter: Counter::Zero,
+            }
+        };
+        let parse = MappedFunction {
+            expressions: Vec::new(),
+            regions: vec![code(10, 12, Counter::Ref(0)), code(11, 11, Counter::Ref(1))],
+        };
+        let functions = vec![
+            Function { name: "my_crate::parse".into(), counters: 0..2 },
+            Function { name: "my_crate::helper".into(), counters: 2..3 },
+        ];
+        let map = mapped.then(|| {
+            SourceMap::new(vec!["/work/src/lib.rs".into()], vec![parse], vec![Some(0), None])
+        });
+        Model::new(functions, map)
+    }
+
+    /// The consumers read nothing but the model and the deltas they are
+    /// given, so a model built by hand drives them without the in-process
+    /// reader.
+    #[test]
+    fn the_consumers_read_only_the_model() {
+        let model = model(true);
+        assert!(model.mapped(0).is_some() && model.mapped(1).is_none());
+        let mut tracker = Tracker::new(&model, "my_crate", &[]).expect("both functions");
+        assert_eq!(tracker.selected(), [0, 1]);
+        assert_eq!(tracker.window(), &(0..3));
+        let outer = Delta::from_sorted(vec![(0, 1)]);
+        let both = Delta::from_sorted(vec![(0, 2), (1, 1)]);
+        assert_eq!(tracker.observe(outer.clone()).novelty, 1);
+        assert_eq!(tracker.observe(both.clone()).novelty, 2, "a new class and a new counter");
+        let summary = tracker.summary(&model);
+        assert_eq!((summary.functions_reached, summary.functions_total), (1, 2));
+        assert_eq!((summary.counters_hit, summary.counters_total), (2, 3));
+        assert_eq!(summary.unreached, ["my_crate::helper"]);
+
+        let lines = lines_hit(&model, &outer, tracker.selected()).expect("a source map");
+        assert_eq!(lines["/work/src/lib.rs"], [10, 12], "line 11 is its own region");
+        let lines = lines_hit(&model, &both, tracker.selected()).unwrap();
+        assert_eq!(lines["/work/src/lib.rs"], [10, 11, 12]);
+
+        let target = CoverageTarget::new("src/lib.rs", 11..=11);
+        let mut targets = Targets::resolve(&model, vec![target]).expect("a source map");
+        assert_eq!(targets.functions(), [0]);
+        assert!(!targets.observe(&model, &outer, 0));
+        assert!(targets.observe(&model, &both, 1));
+        let outcome = &targets.outcomes()[0];
+        assert_eq!((outcome.hits, outcome.first_hit_at, outcome.function_inputs), (1, Some(1), 2));
+
+        let mut spectrum = Spectrum::new(&model, tracker.selected()).expect("a source map");
+        spectrum.observe(&model, &outer, false);
+        spectrum.observe(&model, &both, true);
+        let ranked = spectrum.rank(&model, None, 10);
+        assert_eq!((ranked.passing, ranked.failing, ranked.regions), (1, 1, 2));
+        let top = &ranked.suspects[0];
+        assert_eq!(
+            (top.function.as_str(), top.start_line, top.end_line),
+            ("my_crate::parse", 10, 12)
+        );
+        assert_eq!(top.scores.ochiai, 1.0, "the inner region runs in the failing input only");
+    }
+
+    /// Without a source map the tracker still works, and everything that
+    /// needs regions is unavailable.
+    #[test]
+    fn a_model_without_a_source_map_tracks_counters_only() {
+        let model = model(false);
+        let mut tracker = Tracker::new(&model, "", &[]).expect("every function");
+        assert_eq!(tracker.observe(Delta::from_sorted(vec![(2, 1)])).novelty, 1);
+        assert!(model.mapped(0).is_none());
+        assert!(lines_hit(&model, &Delta::default(), tracker.selected()).is_none());
+        assert!(Spectrum::new(&model, tracker.selected()).is_none());
+        assert!(Targets::resolve(&model, vec![CoverageTarget::new("src/lib.rs", 1..=2)]).is_none());
+        assert!(crate::coverage::grid::Grid::new(&model, &[]).is_none());
+        assert!(Tracker::new(&Model::default(), "", &[]).is_none());
+    }
+}

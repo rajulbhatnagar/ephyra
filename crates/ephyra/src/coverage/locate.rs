@@ -19,16 +19,10 @@ use std::{
     ops::Range,
 };
 
-use super::{
-    counters::{
-        Delta,
-        Function,
-        Functions,
-    },
-    mapping::{
-        Kind,
-        Mapping,
-    },
+use super::model::{
+    Delta,
+    Kind,
+    Model,
 };
 
 /// SBFL scores of one region or function.
@@ -190,7 +184,7 @@ impl Locate {
 }
 
 struct Entry {
-    /// Index into [`Functions::all`].
+    /// Index into [`Model::functions`].
     function: usize,
     region: usize,
     /// The false arm of a branch region.
@@ -206,9 +200,10 @@ struct Group {
     entries: Range<usize>,
 }
 
-/// The pass/fail spectrum of one run.
+/// The pass/fail spectrum of one run, over the functions of the model it
+/// was made for, which [`observe`](Spectrum::observe) and
+/// [`rank`](Spectrum::rank) take again.
 pub(crate) struct Spectrum {
-    mapping: &'static Mapping,
     entries: Vec<Entry>,
     /// Per tracked function, its counter window and its entries; sorted by
     /// counter start.
@@ -219,15 +214,15 @@ pub(crate) struct Spectrum {
 
 impl Spectrum {
     /// Columns for the regions of `selected` (indices into
-    /// [`Functions::all`]); `None` when the binary has no mapping.
-    pub fn new(selected: &[usize]) -> Option<Spectrum> {
-        let mapping = Mapping::get()?;
-        let all = Functions::get().all();
+    /// [`Model::functions`]); `None` when `model` has no source map.
+    pub fn new(model: &Model, selected: &[usize]) -> Option<Spectrum> {
+        model.map()?;
+        let all = model.functions();
         let mut entries = Vec::new();
         let mut groups = Vec::new();
         for &index in selected {
             let function = &all[index];
-            let Some(mapped) = mapping.function(function.name_ref, function.func_hash) else {
+            let Some(mapped) = model.mapped(index) else {
                 continue;
             };
             let start = entries.len();
@@ -249,24 +244,22 @@ impl Spectrum {
             }
         }
         groups.sort_by_key(|g| g.counters.start);
-        Some(Spectrum { mapping, entries, groups, passing: 0, failing: 0 })
+        Some(Spectrum { entries, groups, passing: 0, failing: 0 })
     }
 
     /// Add one run's coverage as a passing or failing row.
-    pub fn observe(&mut self, delta: &Delta, failing: bool) {
+    pub fn observe(&mut self, model: &Model, delta: &Delta, failing: bool) {
         if failing {
             self.failing += 1;
         } else {
             self.passing += 1;
         }
-        let all = Functions::get().all();
         let mut values = Vec::new();
         for group in &self.groups {
             if !delta.fill(&group.counters, &mut values) {
                 continue;
             }
-            let function: &Function = &all[self.entries[group.entries.start].function];
-            let Some(mapped) = self.mapping.function(function.name_ref, function.func_hash) else {
+            let Some(mapped) = model.mapped(self.entries[group.entries.start].function) else {
                 continue;
             };
             for entry in &mut self.entries[group.entries.clone()] {
@@ -288,8 +281,9 @@ impl Spectrum {
     }
 
     /// Score and rank; `panic` is the panic site (file, line) when known.
-    pub fn rank(&self, panic: Option<(&str, u32)>, top: usize) -> Locate {
-        let all = Functions::get().all();
+    pub fn rank(&self, model: &Model, panic: Option<(&str, u32)>, top: usize) -> Locate {
+        let all = model.functions();
+        let files = model.map().map_or(&[][..], |m| m.files());
         // Merge the regions of a function: widest lines, strongest scores.
         // Rank and confidence are filled in once all are ranked.
         let mut executed = 0;
@@ -299,12 +293,12 @@ impl Spectrum {
                 continue;
             }
             let function = &all[entry.function];
-            let Some(mapped) = self.mapping.function(function.name_ref, function.func_hash) else {
+            let Some(mapped) = model.mapped(entry.function) else {
                 continue;
             };
             executed += 1;
             let region = &mapped.regions[entry.region];
-            let file = self.mapping.files[region.file].as_str();
+            let file = files[region.file].as_str();
             let (ef, ep) = (entry.ef, entry.ep);
             let nf = self.failing.saturating_sub(ef);
             let np = self.passing.saturating_sub(ep);
@@ -426,11 +420,16 @@ pub(crate) fn same_file(mapped: &str, panic: &str) -> bool {
 }
 
 /// The source lines an input executed, per file, from its counter delta and
-/// the mapping of the selected functions; `None` without a mapping. A line
-/// counts as executed when its innermost region ran (llvm-cov's rule).
-pub(crate) fn lines_hit(delta: &Delta, selected: &[usize]) -> Option<BTreeMap<String, Vec<u32>>> {
-    let mapping = Mapping::get()?;
-    let all = Functions::get().all();
+/// the regions of the selected functions of `model`; `None` when it has no
+/// source map. A line counts as executed when its innermost region ran
+/// (llvm-cov's rule).
+pub(crate) fn lines_hit(
+    model: &Model,
+    delta: &Delta,
+    selected: &[usize],
+) -> Option<BTreeMap<String, Vec<u32>>> {
+    let mapping = model.map()?;
+    let all = model.functions();
     let mut lines: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
     let mut values = Vec::new();
     for &index in selected {
@@ -438,7 +437,7 @@ pub(crate) fn lines_hit(delta: &Delta, selected: &[usize]) -> Option<BTreeMap<St
         if !delta.fill(&function.counters, &mut values) {
             continue;
         }
-        let Some(mapped) = mapping.function(function.name_ref, function.func_hash) else {
+        let Some(mapped) = model.mapped(index) else {
             continue;
         };
         for ((file, line), count) in mapped.line_counts(&values) {
@@ -450,7 +449,7 @@ pub(crate) fn lines_hit(delta: &Delta, selected: &[usize]) -> Option<BTreeMap<St
     Some(
         lines
             .into_iter()
-            .map(|(file, set)| (mapping.files[file].clone(), set.into_iter().collect()))
+            .map(|(file, set)| (mapping.files()[file].clone(), set.into_iter().collect()))
             .collect(),
     )
 }
