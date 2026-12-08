@@ -181,10 +181,10 @@ pub struct Config {
     pub observers: Vec<Observer>,
 }
 
-/// A coverage source for a run, set with
-/// [`Config::coverage_source`](Config::coverage_source): a shared handle to a
-/// [`CoverageSource`](crate::coverage::CoverageSource). Two are equal when they
-/// are the same source. Without the `coverage-model` feature there is none.
+/// A coverage source for a run, set with `Config::coverage_source`: a shared
+/// handle to a `coverage::CoverageSource` (both with the `coverage-model`
+/// feature). Two are equal when they are the same source. Without the
+/// `coverage-model` feature there is none.
 #[derive(Clone)]
 pub struct SourceHandle(
     #[cfg(feature = "coverage-model")] pub(crate) Arc<dyn crate::coverage::CoverageSource>,
