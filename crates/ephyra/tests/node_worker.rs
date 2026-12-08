@@ -254,6 +254,17 @@ fn what_an_input_leaves_running_is_not_the_next_inputs_timeout() {
     assert_eq!(thrown["exception"], "object", "{thrown}");
 }
 
+/// A Node worker's coverage is V8's; asking for LLVM's too is refused at spawn.
+#[cfg(feature = "coverage")]
+#[test]
+fn a_node_worker_takes_no_llvm_coverage() {
+    let spec = WorkerSpec::node("m.js").llvm_coverage("node").state_dir(None);
+    let Err(failure) = Worker::spawn(spec) else {
+        panic!("a Node worker with LLVM coverage was spawned");
+    };
+    assert!(failure.to_string().contains("takes no llvm_coverage"), "{failure}");
+}
+
 /// A CommonJS object's `handle` is called as a method: `this` is the object.
 #[test]
 fn a_handle_method_keeps_its_object() {

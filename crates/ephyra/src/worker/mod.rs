@@ -335,7 +335,8 @@ impl WorkerSpec {
     ///
     /// Options for `node` itself go in `NODE_OPTIONS` ([`Env::set`]); the default
     /// [`Env::clear`] passes none from this process. The worker refuses to start when
-    /// the inspector listens on a port (`--inspect`).
+    /// the inspector listens on a port (`--inspect`). A Node worker takes no
+    /// `llvm_coverage` (feature `coverage`): [`Worker::spawn`] refuses the two together.
     pub fn node(module: impl Into<PathBuf>) -> Self {
         let module = module.into();
         let mut spec = WorkerSpec::new("node").args([
@@ -583,6 +584,20 @@ impl Worker {
             spec.state_dir.as_deref().filter(|d| d.is_relative()).map(|_| here.clone());
         spec.cwd = Some(spec.cwd.map_or_else(|| here.clone(), |dir| here.join(dir)));
         spec.state_dir = spec.state_dir.map(|dir| here.join(dir));
+        // A Node worker's coverage is V8's: LLVM's counters would read the relay's work
+        // as the inputs'.
+        #[cfg(feature = "coverage")]
+        if spec.node && spec.llvm_binary.is_some() {
+            return Err(WorkerFailure {
+                kind: FailureKind::Spawn(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a Node worker (WorkerSpec::node) takes no llvm_coverage: its coverage is V8's",
+                )),
+                request: 0,
+                served: 0,
+                stderr: Tail::default(),
+            });
+        }
         #[cfg(feature = "coverage")]
         let llvm = match spec.llvm_binary.as_mut() {
             Some(binary) => {
@@ -663,7 +678,7 @@ impl Worker {
     /// writes out a Python worker that speaks it. A [Node worker](WorkerSpec::node)'s
     /// coverage is V8's, which the driver takes itself after each reply.
     ///
-    /// With [`WorkerSpec::llvm_coverage`], the source reads the worker's own LLVM
+    /// With `WorkerSpec::llvm_coverage` (feature `coverage`), the source reads the worker's own LLVM
     /// counters instead, and the `ephyra` key of its replies is ignored.
     #[cfg(feature = "coverage-model")]
     pub fn coverage_source(&self) -> crate::config::SourceHandle {
