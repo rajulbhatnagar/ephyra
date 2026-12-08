@@ -27,12 +27,15 @@ use std::{
 /// [`Worker::spawn`](super::Worker::spawn). It is reported, never signalled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Leftover {
-    /// The worker's pid, which is also its process-group id.
+    /// The worker's pid, which is also its process-group id. The worker itself may be
+    /// gone while other processes of its group (its children) live on.
     pub pid: u32,
     /// The pid of the process that started it, now gone.
     pub parent: u32,
     /// The record that names it.
     pub record: PathBuf,
+    /// The live processes of its process group, the worker first if it is one of them.
+    pub members: Vec<u32>,
 }
 
 /// A record's contents.
@@ -48,16 +51,44 @@ struct Record {
 /// 22 and 3 of `/proc/<pid>/stat`, where a zombie is `Z` and a process being reaped `X`
 /// (or `x`). `None` once the process is gone.
 pub(super) fn start_time(pid: u32) -> Option<(u64, bool)> {
+    stat(pid).map(|s| (s.start, s.exited))
+}
+
+/// What `/proc/<pid>/stat` says of a process.
+#[derive(Debug, PartialEq, Eq)]
+struct Stat {
+    exited: bool,
+    pgrp: u32,
+    start: u64,
+}
+
+fn stat(pid: u32) -> Option<Stat> {
     parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
-fn parse_stat(stat: &str) -> Option<(u64, bool)> {
+fn parse_stat(stat: &str) -> Option<Stat> {
     // The command name, field 2, is in parentheses and may hold anything.
     let rest = &stat[stat.rfind(')')? + 1..];
     let mut fields = rest.split_ascii_whitespace();
     let exited = matches!(fields.next()?, "Z" | "X" | "x");
-    let start = fields.nth(18)?.parse().ok()?;
-    Some((start, exited))
+    let pgrp = fields.nth(1)?.parse().ok()?;
+    let start = fields.nth(16)?.parse().ok()?;
+    Some(Stat { exited, pgrp, start })
+}
+
+/// The live processes of process group `pgid` that started no earlier than `since`, the
+/// worker's start: a group id is not reused while any process of the group lives.
+fn members(pgid: u32, since: u64) -> Vec<u32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut found: Vec<u32> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| stat(pid).is_some_and(|s| !s.exited && s.pgrp == pgid && s.start >= since))
+        .collect();
+    found.sort_unstable();
+    found
 }
 
 /// Whether `pid` is a live (not exited) process that started at `start`.
@@ -122,16 +153,17 @@ pub(super) fn prepare(dir: &Path, base: Option<&Path>) -> Result<(), String> {
     }
 }
 
-/// Write the record of worker `pid` in `dir`; its path, if that worked. A worker without a record
+/// Write the record of worker `pid` in `dir`: its path, or why not. A worker without a record
 /// is still torn down; only the leftover report misses it. The file is created anew,
 /// never opened through a symlink or onto a FIFO.
-pub(super) fn record(dir: &Path, base: Option<&Path>, pid: u32) -> Option<PathBuf> {
-    let (start, _) = start_time(pid)?;
+pub(super) fn record(dir: &Path, base: Option<&Path>, pid: u32) -> Result<PathBuf, String> {
+    let gone = || "it is gone already".to_string();
+    let (start, _) = start_time(pid).ok_or_else(gone)?;
     let me = std::process::id();
-    let (parent_start, _) = start_time(me)?;
+    let (parent_start, _) = start_time(me).ok_or("this process has no /proc entry")?;
     let record = Record { pid, start, parent: me, parent_start };
     // Made again if it was removed during the run.
-    prepare(dir, base).ok()?;
+    prepare(dir, base)?;
     let path = dir.join(pid.to_string());
     let create = || {
         fs::OpenOptions::new()
@@ -142,13 +174,15 @@ pub(super) fn record(dir: &Path, base: Option<&Path>, pid: u32) -> Option<PathBu
     };
     // A record left under this pid (a reused one) is replaced; whatever it is, only its
     // name is removed.
-    let mut file = create().or_else(|_| fs::remove_file(&path).and_then(|()| create())).ok()?;
-    file.write_all(&serde_json::to_vec(&record).ok()?).ok()?;
-    Some(path)
+    let written = create()
+        .or_else(|_| fs::remove_file(&path).and_then(|()| create()))
+        .and_then(|mut file| file.write_all(&serde_json::to_vec(&record)?));
+    written.map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(path)
 }
 
-/// Report the leftovers recorded in `dir`, and delete the records of workers that are
-/// gone. Only files named by a number are looked at, and at most 4 KiB of each is read.
+/// Report the leftovers recorded in `dir`, and delete the records of workers whose whole
+/// process group is gone. Only files named by a number are looked at, and at most 4 KiB of each is read.
 pub(super) fn scan(dir: &Path, base: Option<&Path>) -> Vec<Leftover> {
     if !real_dir(dir, base) {
         return Vec::new();
@@ -183,10 +217,23 @@ pub(super) fn scan(dir: &Path, base: Option<&Path>) -> Vec<Leftover> {
         if record.pid != pgid || alive(record.parent, record.parent_start) {
             continue;
         }
-        if alive(record.pid, record.start) {
-            found.push(Leftover { pid: record.pid, parent: record.parent, record: path });
-        } else {
+        // The worker, or what it started in its group, may outlive it.
+        let others = || members(record.pid, record.start).into_iter().filter(|&p| p != record.pid);
+        let members: Vec<u32> = match start_time(record.pid) {
+            // The worker lives on, with the processes of its group.
+            Some((start, false)) if start == record.start => {
+                std::iter::once(record.pid).chain(others()).collect()
+            },
+            // Its pid was reused: a group id is not reused while its group lives, so the
+            // group is gone.
+            Some((_, false)) => Vec::new(),
+            // Gone, or a zombie: what it started in its group may live on.
+            _ => others().collect(),
+        };
+        if members.is_empty() {
             let _ = fs::remove_file(&path);
+        } else {
+            found.push(Leftover { pid: record.pid, parent: record.parent, record: path, members });
         }
     }
     found.sort_by_key(|l| l.pid);
@@ -231,11 +278,12 @@ mod tests {
     #[test]
     fn exited_processes_are_zombies_or_being_reaped() {
         let line =
-            |state: &str| format!("42 (a) b) {state} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0");
-        assert_eq!(parse_stat(&line("S")), Some((777, false)));
-        assert_eq!(parse_stat(&line("R")), Some((777, false)));
+            |state: &str| format!("42 (a) b) {state} 1 9 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0");
+        let stat = |exited| Some(Stat { exited, pgrp: 9, start: 777 });
+        assert_eq!(parse_stat(&line("S")), stat(false));
+        assert_eq!(parse_stat(&line("R")), stat(false));
         for exited in ["Z", "X", "x"] {
-            assert_eq!(parse_stat(&line(exited)), Some((777, true)), "{exited}");
+            assert_eq!(parse_stat(&line(exited)), stat(true), "{exited}");
         }
         assert_eq!(parse_stat("42 (no close"), None);
     }
@@ -262,7 +310,7 @@ mod tests {
         // A state directory that is a link is not used.
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&records, &link).unwrap();
-        assert!(record(&link, Some(dir.path()), me).is_none());
+        assert!(record(&link, Some(dir.path()), me).is_err());
         assert!(scan(&link, Some(dir.path())).is_empty());
     }
 
@@ -289,6 +337,46 @@ mod tests {
         assert!(elsewhere.path().join("workers").is_dir());
         // A record whose directory was removed makes it again.
         fs::remove_dir_all(&nested).unwrap();
-        assert!(record(&nested, Some(base), std::process::id()).is_some());
+        assert!(record(&nested, Some(base), std::process::id()).is_ok());
+    }
+
+    #[test]
+    fn a_group_whose_worker_is_gone_is_still_a_leftover() {
+        use std::{
+            io::Write as _,
+            os::unix::process::CommandExt,
+            process::{
+                Command,
+                Stdio,
+            },
+        };
+        // A "worker" in its own group that starts a child, then exits when told.
+        let mut leader = Command::new("sh")
+            .args(["-c", "sleep 30 & read line"])
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = leader.id();
+        let (start, _) = start_time(pgid).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while members(pgid, start).len() < 2 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        leader.stdin.take().unwrap().write_all(b"go\n").unwrap();
+        leader.wait().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let gone_parent = Record { pid: pgid, start, parent: u32::MAX, parent_start: 1 };
+        fs::write(dir.path().join(pgid.to_string()), serde_json::to_vec(&gone_parent).unwrap())
+            .unwrap();
+        let found = scan(dir.path(), Some(dir.path()));
+        // Torn down by the group id this test recorded: its leader is reaped, but the
+        // sleep, its only other member, holds the id, so it names that group still.
+        super::super::sys::kill_group(pgid);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].pid, pgid);
+        assert_eq!(found[0].members.len(), 1, "{found:?}");
+        assert_ne!(found[0].members[0], pgid);
+        assert!(dir.path().join(pgid.to_string()).exists(), "a leftover is reported, not removed");
     }
 }

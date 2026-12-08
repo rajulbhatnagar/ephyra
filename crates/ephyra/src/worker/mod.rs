@@ -350,7 +350,10 @@ impl WorkerSpec {
     }
 
     /// Where live workers are recorded, for the leftover report; `None` records nothing.
-    /// Default `.ephyra/workers`, relative to this process's working directory.
+    /// Default `.ephyra/workers`, relative to this process's working directory. A
+    /// relative directory is refused if a link sits in its path; an absolute one is used
+    /// as given, links and all, so it must be private to this user (not a shared `/tmp`
+    /// path).
     pub fn state_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.state_dir = dir;
         self
@@ -395,6 +398,8 @@ pub struct Worker {
     /// For a state directory given relative, the working directory at spawn: the
     /// components below it are checked not to be links.
     state_base: Option<PathBuf>,
+    /// A worker could not be recorded, and that was said.
+    unrecorded: bool,
 }
 
 impl std::fmt::Debug for Worker {
@@ -414,8 +419,7 @@ impl Worker {
         // Relative paths are this process's, now, whatever it does with its working
         // directory later: the worker's working directory is pinned (to this one when
         // none is set), and a relative program is found from it.
-        let needs_here = !spec.cwd.as_deref().is_some_and(Path::is_absolute)
-            || spec.state_dir.as_deref().is_some_and(Path::is_relative);
+        let needs_here = !spec.cwd.as_deref().is_some_and(Path::is_absolute);
         let here = match std::env::current_dir() {
             Ok(here) => here,
             Err(error) if needs_here => {
@@ -432,7 +436,18 @@ impl Worker {
                     stderr: Tail::default(),
                 });
             },
-            Err(_) => PathBuf::new(),
+            Err(error) => {
+                // Only the record of live workers needs it: go on without one.
+                if spec.state_dir.as_deref().is_some_and(Path::is_relative) {
+                    eprintln!(
+                        "ephyra: warning [worker_state_dir]: workers are not recorded and \
+                         leftovers are not reported: this process's working directory, which \
+                         the state directory is relative to: {error}"
+                    );
+                    spec.state_dir = None;
+                }
+                PathBuf::new()
+            },
         };
         let state_base =
             spec.state_dir.as_deref().filter(|d| d.is_relative()).map(|_| here.clone());
@@ -455,10 +470,12 @@ impl Worker {
         for left in &leftovers {
             eprintln!(
                 "ephyra: warning [worker_leftover]: worker {} (recorded in {}) outlived the \
-                 process {} that started it and is still running; it is not signalled",
+                 process {} that started it, and its process group still has live processes \
+                 {:?}; they are not signalled",
                 left.pid,
                 left.record.display(),
-                left.parent
+                left.parent,
+                left.members
             );
         }
         let mut worker = Worker {
@@ -469,6 +486,7 @@ impl Worker {
             warnings: Vec::new(),
             leftovers,
             state_base,
+            unrecorded: false,
         };
         worker.live = Some(worker.start()?);
         Ok(worker)
@@ -788,10 +806,19 @@ impl Worker {
                 return Err(spawn_failure(error));
             }
         }
-        live.record = spec
-            .state_dir
-            .as_deref()
-            .and_then(|dir| leftover::record(dir, self.state_base.as_deref(), pid));
+        if let Some(dir) = spec.state_dir.as_deref() {
+            match leftover::record(dir, self.state_base.as_deref(), pid) {
+                Ok(path) => live.record = Some(path),
+                Err(why) if !self.unrecorded => {
+                    self.unrecorded = true;
+                    eprintln!(
+                        "ephyra: warning [worker_state_dir]: worker {pid} is not recorded, so \
+                         the next run cannot report it if it outlives this one: {why}"
+                    );
+                },
+                Err(_) => {},
+            }
+        }
         Ok(live)
     }
 }
@@ -862,7 +889,6 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(offset, |h, &b| (h ^ u64::from(b)).wrapping_mul(prime))
 }
 
-/// The output of a reply to request `id`, or what is wrong with it.
 /// The output of the reply `line` to request `id`, or what is wrong with it and whether
 /// the line is that request's (it has its id), not something written before.
 fn parse_reply(line: &[u8], id: u64) -> Result<Value, (String, bool)> {
@@ -957,6 +983,9 @@ impl Live {
             if let Some(line) = self.next_line(max) {
                 return line;
             }
+            // The time first, then the exit: a worker that exited by then is a crash, not
+            // a timeout, however close to the deadline.
+            let now = Instant::now();
             if let Some(exit) = self.exited() {
                 // Everything the worker wrote before it exited is in the pipe now.
                 let _ = self.drain_stdout(max);
@@ -966,7 +995,6 @@ impl Live {
             if self.stdout.is_none() {
                 cut_short(&mut deadline, &mut cut);
             }
-            let now = Instant::now();
             if now >= deadline {
                 let what = match (self.stdout.is_none(), broken_stdin) {
                     (false, false) => return Err(FailureKind::TimedOut { after: limit }),

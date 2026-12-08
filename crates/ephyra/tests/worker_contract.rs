@@ -1175,6 +1175,19 @@ mod contract {
         let got: i64 = w.call(&0).unwrap_or_else(|f| panic!("after a move: {f}"));
         assert_eq!(got, 1);
         assert_eq!(w.stats().spawns, 2);
+        // From a working directory that is gone: absolute paths still start a worker (the
+        // default relative state directory is only dropped); paths that need it do not.
+        let program = scratch.path().join(&name).join("w.sh");
+        let doomed = tempfile::tempdir().unwrap();
+        std::env::set_current_dir(doomed.path()).unwrap();
+        fs::remove_dir(doomed.path()).unwrap();
+        let absolute = WorkerSpec::new(&program).cwd(scratch.path());
+        let started = Worker::spawn(absolute).map(|mut w| w.call::<_, i64>(&0));
+        let relative = Worker::spawn(WorkerSpec::new(&program)).map(|_| ());
+        std::env::set_current_dir(&home).unwrap();
+        assert_eq!(started.unwrap_or_else(|f| panic!("{f}")).unwrap_or_else(|f| panic!("{f}")), 1);
+        let f = relative.expect_err("no working directory to pin");
+        assert!(matches!(f.kind, FailureKind::Spawn(_)), "{f}");
     }
 
     /// The seed a worker receives is `seed_of` the input, and does not depend on a
