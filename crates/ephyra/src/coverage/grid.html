@@ -139,7 +139,7 @@ button:hover { border-color: var(--accent); }
   document.getElementById("prop").textContent = data.property;
   document.getElementById("facts").innerHTML =
     "<span><b>" + data.tests + "</b> tests</span><span><b>" + data.inputs + "</b> inputs observed</span>" +
-    "<span>filter <b>" + esc(data.filter) + "</b></span><span>seed <b>" + data.seed + "</b></span>" +
+    (data.filter ? "<span>filter <b>" + esc(data.filter) + "</b></span>" : "") + "<span>seed <b>" + data.seed + "</b></span>" +
     "<span><b>" + data.functions_reached + "</b> of <b>" + functions.length + "</b> functions reached</span>" +
     (data.source ? "<span>source <b>" + esc(data.source) + "</b>" + (data.has_counts === false ? ", no counts" : "") +
       (data.novelty_only ? ", novelty only: input counts are first reaches" : "") + "</span>" : "") +
@@ -547,7 +547,7 @@ button:hover { border-color: var(--accent); }
     readPalette();
     var out = "<h2>" + esc(fn.name) + "</h2><div class=\"sub\">" + esc(file.display) + ":" + fn.start + "–" + fn.end +
       " · entered by <b>" + fn.inputs + "</b> of " + data.inputs + ' inputs · <a data-map="1">show in map</a></div>' +
-      '<div class="legend">columns: inputs that executed the line, executions in total.<i style="background:rgba(' + heat(1) + ',.6)"></i>executed by most inputs<i style="background:rgba(' + heat(0.4) + ',.6)"></i>by few<i style="background:rgba(' + heat(0) + ',.6)"></i>never</div>' +
+      '<div class="legend">columns: inputs that executed the line' + (data.has_counts === false ? '' : ', executions in total') + '.<i style="background:rgba(' + heat(1) + ',.6)"></i>executed by most inputs<i style="background:rgba(' + heat(0.4) + ',.6)"></i>by few<i style="background:rgba(' + heat(0) + ',.6)"></i>never</div>' +
       '<table class="src"><tbody>';
     var first = Math.max(1, fn.start), last = fn.end;
     for (var line = first; line <= last; line++) {
