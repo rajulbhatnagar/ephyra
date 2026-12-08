@@ -369,8 +369,9 @@ impl WorkerSpec {
     /// files the worker's coverage names. Default none: the grid shows file names
     /// without contents, since a worker could name any file (the repository's `.env`,
     /// say). A file is read only when its path lies below one of these, no component
-    /// below the root starts with a dot (`.git`, `.env`), no component is a link (each
-    /// is opened without following links), it is a regular file and it is at most 2 MB.
+    /// below the root starts with a dot (`.git`, `.env`, `..`; a lone `.` is dropped
+    /// first, as paths do), no component is a link (each is opened without following
+    /// links), it is a regular file, it is at most 2 MB and it is UTF-8.
     /// A relative root is resolved against this process's working directory at spawn;
     /// a relative file name from the worker, against the worker's.
     pub fn source_roots<P: Into<PathBuf>>(mut self, roots: impl IntoIterator<Item = P>) -> Self {
@@ -1419,6 +1420,53 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[cfg(feature = "coverage-model")]
+    #[test]
+    fn sources_are_read_below_the_roots_only() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        for dir in [root.join("pkg"), root.join(".git"), outside.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(root.join("pkg/a.py"), "a = 1\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join(".git/config"), "x").unwrap();
+        std::fs::write(outside.join("b.py"), "b = 1\n").unwrap();
+        std::fs::write(root.join("big.py"), vec![b'#'; MAX_SOURCE as usize + 1]).unwrap();
+        std::fs::write(root.join("bytes.py"), [0xff, 0xfe]).unwrap();
+        symlink(outside.join("b.py"), root.join("link.py")).unwrap();
+        symlink(&outside, root.join("linkdir")).unwrap();
+        let fifo = std::process::Command::new("mkfifo").arg(root.join("fifo.py")).status();
+        assert!(fifo.unwrap().success());
+        let roots = [root.clone()];
+        let read = |cwd: &Path, file: &str| read_source(&roots, cwd, file);
+        assert_eq!(read(&root, "pkg/a.py").as_deref(), Some("a = 1\n"));
+        assert_eq!(read(&root.join("pkg"), "a.py").as_deref(), Some("a = 1\n"), "relative to cwd");
+        // `.` names the directory it is in; paths drop it.
+        assert_eq!(read(&root, "./pkg/./a.py").as_deref(), Some("a = 1\n"));
+        let absolute = root.join("pkg/a.py");
+        assert_eq!(read(&outside, absolute.to_str().unwrap()).as_deref(), Some("a = 1\n"));
+        let refused = [
+            (".env", "a dot file"),
+            (".git/config", "below a dot directory"),
+            ("pkg/../pkg/a.py", "a parent component"),
+            ("../outside/b.py", "outside the root"),
+            ("link.py", "a symlinked file"),
+            ("linkdir/b.py", "below a symlinked directory"),
+            ("fifo.py", "a FIFO (opening it would block)"),
+            ("big.py", "larger than the cap"),
+            ("bytes.py", "not UTF-8"),
+            ("pkg", "a directory"),
+            ("missing.py", "missing"),
+            ("", "empty"),
+        ];
+        for (file, why) in refused {
+            assert_eq!(read(&root, file), None, "{file}: {why}");
+        }
+        assert_eq!(read(&outside, "b.py"), None, "a cwd outside the roots");
+    }
 
     #[test]
     fn env_resolution_is_explicit() {
