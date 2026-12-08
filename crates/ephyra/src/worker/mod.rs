@@ -420,8 +420,9 @@ impl WorkerSpec {
     /// counters with its children. A worker whose main thread waits for requests
     /// other than in a read of its stdin or a poll (a JVM, a thread parked on a
     /// futex) is never seen idle: the first two processes are each waited for up to
-    /// the startup timeout (at least 2 s, at most 60 s), then no process is waited
-    /// for, with a warning; so are processes that write no profile.
+    /// the startup timeout (at least 2 s, at most 10 minutes), then no process is
+    /// waited for, with a warning. A process is waited for to write its profile up to
+    /// the startup timeout (at most 60 s), or 1 s once two in a row wrote none.
     #[cfg(feature = "coverage")]
     pub fn llvm_coverage(mut self, binary: impl Into<PathBuf>) -> Self {
         self.llvm_binary = Some(binary.into());
