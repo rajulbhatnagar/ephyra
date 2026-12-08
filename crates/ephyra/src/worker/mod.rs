@@ -308,25 +308,30 @@ impl WorkerSpec {
 
     /// A Node.js worker: `node`, from `PATH`, imports `module` (a CommonJS or ES module,
     /// a path relative to the worker's working directory) and calls the function it
-    /// exports (`module.exports`, `export default`, or one named `handle`) with each
-    /// input, and the request (`id`, `seed`, `deadline_ms`) as its second argument;
-    /// what it returns, or resolves to, is the output. A thrown exception becomes the
-    /// output `{"exception": name, "message": text}`, and so does an output JSON
-    /// cannot carry (a `BigInt`, a cycle). What the module writes to stdout goes to
+    /// exports (`module.exports`, `export default`, or a `handle` method of either)
+    /// with each input, and the request (`id`, `seed`, `deadline_ms`) as its second
+    /// argument; what it returns, or resolves to, is the output. A thrown exception
+    /// becomes the output `{"exception": name, "message": text}`, and so does an output
+    /// JSON cannot carry (a `BigInt`, NaN, a function, a cycle). Lone UTF-16
+    /// surrogates in it read as U+FFFD. What the module writes to stdout goes to
     /// stderr. [`args`](Self::args) reach the module in `process.argv`, from index 2.
     ///
     /// With the `coverage-model` feature, [`Worker::coverage_source`] reports the
     /// lines each request ran, with block counts (`coverage source: node (block
-    /// counts)`): V8's precise coverage, taken after every request over the DevTools
-    /// protocol through the worker's own stdin and stdout, so no port is opened; V8's
-    /// ranges are mapped to lines here, a line taking the count of the innermost range
-    /// around its first non-blank character. Covered: scripts with a `file:` URL
-    /// outside `node_modules`, the functions in them; what a module's body runs when
-    /// it loads is no request's, and is not counted. A closure's lines count as the
-    /// function's around it. Coverage costs about half a millisecond a request.
+    /// counts)`): V8's precise coverage, taken before and after every request over the
+    /// DevTools protocol through the worker's own stdin and stdout, so no port is
+    /// opened; V8's ranges are mapped to lines here, a line taking the count of the
+    /// innermost range around its first character (after any closing brackets).
+    /// Covered: scripts with a `file:` URL outside `node_modules`, the functions in
+    /// them, named by their file's path below the worker's working directory
+    /// (`lib::parse::classify`); a closure's lines count as the function's around it,
+    /// and what runs outside a request (a module's body at load, a timer firing
+    /// between requests) is no input's. Coverage costs about half a millisecond a
+    /// request.
     ///
     /// Options for `node` itself go in `NODE_OPTIONS` ([`Env::set`]); the default
-    /// [`Env::clear`] passes none from this process.
+    /// [`Env::clear`] passes none from this process. The worker refuses to start when
+    /// the inspector listens on a port (`--inspect`).
     pub fn node(module: impl Into<PathBuf>) -> Self {
         let module = module.into();
         let mut spec = WorkerSpec::new("node").args([
@@ -894,7 +899,9 @@ impl Worker {
         // What made the worker unusable after it replied: it is replaced, not blamed.
         let mut broken = None;
         let transacted = node::prepare(&mut live, &self.spec, limit)
-            .and_then(|()| live.transact(&line, limit, self.spec.max_message));
+            .and_then(|()| live.transact(&line, limit, self.spec.max_message))
+            // What a Node worker writes may hold lone surrogates, which serde rejects.
+            .map(|reply| if self.spec.node { node::well_formed(reply) } else { reply });
         let output = match transacted {
             Ok(reply) => {
                 match parse_reply(&reply, id) {
@@ -904,9 +911,16 @@ impl Worker {
                             llvm.replied();
                         }
                         match node::coverage(&mut live, ephyra, self.spec.timeout) {
-                            Ok(_ephyra) => {
+                            Ok(node::Covered::Wire(_ephyra)) => {
                                 #[cfg(feature = "coverage-model")]
                                 self.coverage.reply(_ephyra.as_ref());
+                            },
+                            Ok(node::Covered::Missing(_why)) => {
+                                #[cfg(feature = "coverage-model")]
+                                {
+                                    self.coverage.reply(None);
+                                    self.coverage.failed(&format!("request {id}: {_why}"));
+                                }
                             },
                             Err(what) => {
                                 #[cfg(feature = "coverage-model")]

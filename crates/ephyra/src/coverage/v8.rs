@@ -6,16 +6,24 @@
 //!
 //! V8 reports, per function of a script, ranges of UTF-16 offsets into the script's
 //! source with how many times each ran; the first range is the function's own. Ranges
-//! nest, and V8 leaves out a range whose count equals its parent's. A line's count is
-//! the count of the **innermost range around its first non-blank character**: the
-//! shortest range containing that offset (of equal ones, the last reported), as
-//! llvm-cov reads regions. A range never marks every line it spans: a block that
-//! starts in the middle of a line (`if (x) { return 1; }`) says nothing of the line's
-//! start.
+//! nest, and V8 leaves out a range whose count equals its parent's. A line's count
+//! is the count of the **innermost range around its first character**: the shortest
+//! range containing that offset (of equal ones, the last reported), as llvm-cov reads
+//! regions. A range never marks every line it spans: a block that starts in the
+//! middle of a line (`if (x) { return 1; }`) says nothing of the line's start.
 //!
-//! Lines are split at `\n` only, as the grid shows them. A line holds code when its
-//! first non-blank character starts neither a `//` or `/*` comment nor a `*` comment
-//! continuation (`*` then a blank, `/` or `*`, or nothing), and is not `}`.
+//! Lines are split at `\n` only, as the grid shows them. A line's first character is
+//! its first that is neither blank nor a closing `}`, `)`, `]` or a `;` or `,` after
+//! one, so `} else if (y) {` reads at its `else`, which V8 counts with the branch that
+//! reaches it. A line holds code when it has a first character and that does not
+//! start a `//` or `/*` comment or a `*` comment continuation (`*` then a blank, `/`,
+//! `*` or nothing: a line continuing `a\n  * b` reads as a comment). Lines inside a
+//! block comment or a template literal read as code of what is around them.
+//!
+//! A line belongs to the outermost function around its first character other than
+//! the script's top level (its module body) and V8's synthetic functions (named
+//! `<...>`: `<instance_members_initializer>`, whose range is a whole class body), so
+//! a class's field initializers, like its header, belong to no function.
 
 use std::cmp::Reverse;
 
@@ -61,11 +69,16 @@ fn blank(c: char) -> bool {
     )
 }
 
-/// Whether a line whose text from its first non-blank character is `text` holds code.
+/// What a line's first character is not: blank, or closing what came before.
+fn leading(c: char) -> bool {
+    blank(c) || matches!(c, '}' | ')' | ']' | ';' | ',')
+}
+
+/// Whether a line whose text from its first character is `text` holds code.
 fn is_code(text: &str) -> bool {
     let mut chars = text.chars();
     match chars.next() {
-        None | Some('}') => false,
+        None => false,
         Some('/') => !matches!(chars.next(), Some('/' | '*')),
         Some('*') => chars.next().is_some_and(|c| !(blank(c) || c == '/' || c == '*')),
         Some(_) => true,
@@ -76,8 +89,8 @@ fn utf16(text: &str) -> u64 {
     text.chars().map(|c| c.len_utf16() as u64).sum()
 }
 
-/// A script's lines of code, each with the UTF-16 offset of its first non-blank
-/// character, ascending.
+/// A script's lines of code, each with the UTF-16 offset of its first character,
+/// ascending.
 #[derive(Clone, Debug)]
 pub(crate) struct Script {
     lines: Vec<u32>,
@@ -94,7 +107,7 @@ impl Script {
             let Ok(number) = u32::try_from(index + 1) else {
                 break;
             };
-            let text = line.trim_start_matches(blank);
+            let text = line.trim_start_matches(leading);
             if is_code(text) {
                 lines.push(number);
                 points.push(offset + utf16(&line[..line.len() - text.len()]));
@@ -119,7 +132,7 @@ impl Script {
 
     /// For each line of code inside some range of `functions`: its index in
     /// [`lines`](Self::lines) and the count of the innermost range around its first
-    /// non-blank character (the shortest; of equal ones, the last), by index.
+    /// character (the shortest; of equal ones, the last), by index.
     pub(crate) fn counts(&self, functions: &[Function]) -> Vec<(usize, u64)> {
         let blocks: Vec<Block> = functions.iter().flat_map(|f| f.ranges.iter().copied()).collect();
         let spans: Vec<Option<(u64, u64)>> =
@@ -134,12 +147,15 @@ impl Script {
 
     /// For each line of code inside a function of `functions` other than the top
     /// level: its index in [`lines`](Self::lines) and the outermost such function
-    /// around its first non-blank character (the longest; of equal ones, the first),
-    /// by index.
+    /// around its first character (the longest; of equal ones, the first; never a
+    /// synthetic one, named `<...>`), by index.
     pub(crate) fn owners(&self, functions: &[Function]) -> Vec<(usize, usize)> {
         let spans: Vec<Option<(u64, u64)>> = functions
             .iter()
-            .map(|f| f.ranges.first().filter(|_| !self.is_top_level(f)).map(|r| (r.start, r.end)))
+            .map(|f| {
+                let owns = !self.is_top_level(f) && !f.name.starts_with('<');
+                f.ranges.first().filter(|_| owns).map(|r| (r.start, r.end))
+            })
             .collect();
         let len = |k: usize| spans[k].map_or(0, |(s, e)| e.saturating_sub(s));
         let mut order: Vec<usize> = (0..spans.len()).collect();
@@ -240,10 +256,13 @@ mod tests {
             f.name.is_empty() && f.ranges.first().is_some_and(|r| r.start == 0 && r.end >= total)
         };
         let (mut counts, mut owners) = (BTreeMap::new(), BTreeMap::new());
+        // JavaScript's white space and line terminators: Unicode's White_Space but
+        // U+0085, and the byte order mark.
+        let js_blank = |c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}';
         let mut start = 0;
         for (n, line) in source.split('\n').enumerate() {
             let number = n as u32 + 1;
-            let first = line.char_indices().find(|&(_, c)| !blank(c));
+            let first = line.char_indices().find(|&(_, c)| !js_blank(c) && !"})];,".contains(c));
             let line_start = start;
             start += line.len() + 1;
             let Some((at, c)) = first else {
@@ -252,9 +271,8 @@ mod tests {
             let rest = &line[at + c.len_utf8()..];
             let next = rest.chars().next();
             let comment = match c {
-                '}' => true,
                 '/' => matches!(next, Some('/' | '*')),
-                '*' => next.is_none_or(|d| blank(d) || d == '/' || d == '*'),
+                '*' => next.is_none_or(|d| js_blank(d) || d == '/' || d == '*'),
                 _ => false,
             };
             if comment {
@@ -271,10 +289,12 @@ mod tests {
             if let Some((_, k)) = best {
                 counts.insert(number, blocks[k].count);
             }
+            // The longest function around it but the top level and synthetic ones.
             let mut outer: Option<(u64, usize)> = None;
             for (k, func) in functions.iter().enumerate() {
                 if let Some(b) = func.ranges.first()
                     && !top(func)
+                    && !func.name.starts_with('<')
                     && inside(b)
                     && outer.is_none_or(|(len, _)| b.end - b.start > len)
                 {
@@ -290,6 +310,12 @@ mod tests {
 
     const PIECES: &[&str] = &[
         "x",
+        "} else {",
+        "})",
+        "]",
+        ") +",
+        ";",
+        ", z",
         "y = 1;",
         "if (a) { b(); }",
         "return 1;",
@@ -346,10 +372,8 @@ mod tests {
                         Block { start, end: g.int(0u64..=len + 2), count: g.int(0u64..=3) }
                     })
                     .collect();
-                out.push(Function {
-                    name: if g.bool() { String::new() } else { "f".into() },
-                    ranges,
-                });
+                let name = g.pick(&["", "f", "<instance_members_initializer>"]).to_string();
+                out.push(Function { name, ranges });
             }
             return out;
         }
@@ -378,10 +402,12 @@ mod tests {
             }
             at = e.max(s + 1);
         }
-        out.push(Function {
-            name: if top { String::new() } else { format!("f{}", out.len()) },
-            ranges,
-        });
+        let name = match (top, g.int(0u8..=5)) {
+            (true, _) => String::new(),
+            (false, 0) => "<static_initializer>".to_string(),
+            (false, _) => format!("f{}", out.len()),
+        };
+        out.push(Function { name, ranges });
         for (s, e) in children {
             nest(g, out, s, e, false, depth + 1);
         }

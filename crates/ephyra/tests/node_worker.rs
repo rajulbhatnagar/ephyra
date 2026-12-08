@@ -172,8 +172,9 @@ fn a_worker_that_dies_after_replying_loses_that_inputs_coverage_only() {
 }
 
 /// The relay's protocol holds: an ES module's named `handle`, a thrown exception and
-/// an output JSON cannot carry are outputs, what the module prints reaches stderr only,
-/// and a `debugger` statement does not stop the worker.
+/// an output JSON cannot carry (a `BigInt`, NaN, a function) are outputs, what the
+/// module prints reaches stderr only, and a `debugger` statement does not stop the
+/// worker.
 #[test]
 fn the_relay_keeps_its_protocol() {
     if !node_ready() {
@@ -185,8 +186,8 @@ fn the_relay_keeps_its_protocol() {
         dir.join("esm.mjs"),
         "console.log('loading');\nexport function handle(x, request) {\n  debugger;\n  \
          console.log('noise', x);\n  if (x === 'throw') throw new TypeError('no');\n  if (x \
-         === 'big') return 10n;\n  if (x === 'none') return undefined;\n  return [x, \
-         typeof request.seed];\n}\n",
+         === 'big') return 10n;\n  if (x === 'nan') return [NaN];\n  if (x === 'fn') return \
+         () => 1;\n  if (x === 'none') return undefined;\n  return [x, typeof request.seed];\n}\n",
     )
     .unwrap();
     let spec = WorkerSpec::node("esm.mjs").cwd(dir).state_dir(None);
@@ -199,7 +200,9 @@ fn the_relay_keeps_its_protocol() {
         call(&mut worker, "throw"),
         serde_json::json!({"exception": "TypeError", "message": "no"})
     );
-    assert_eq!(call(&mut worker, "big")["exception"], "TypeError");
+    for not_json in ["big", "nan", "fn"] {
+        assert_eq!(call(&mut worker, not_json)["exception"], "TypeError", "{not_json}");
+    }
     assert_eq!(call(&mut worker, "none"), Value::Null);
     assert!(worker.warnings().is_empty(), "{:?}", worker.warnings());
     assert_eq!(worker.stats().spawns, 1);
@@ -213,6 +216,23 @@ fn the_relay_keeps_its_protocol() {
     let coverage = report.coverage.as_ref().unwrap();
     assert_eq!(coverage.functions_reached, 1, "{text}");
     assert!(coverage.unreached.is_empty(), "{text}");
+}
+
+/// A CommonJS object's `handle` is called as a method: `this` is the object.
+#[test]
+fn a_handle_method_keeps_its_object() {
+    if !node_ready() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("obj.js"),
+        "module.exports = { k: 1, handle(x) { return this.k + x; } };\n",
+    )
+    .unwrap();
+    let spec = WorkerSpec::node("obj.js").cwd(dir.path()).state_dir(None);
+    let mut worker = Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+    assert_eq!(worker.call::<_, u32>(&1).unwrap_or_else(|f| f.fail()), 2);
 }
 
 /// A module that does not export a function is a crash of the first request, with

@@ -3,28 +3,41 @@
 
 //! Node workers ([`WorkerSpec::node`](super::WorkerSpec::node)): the relay that runs the
 //! module's function, and, with the `coverage-model` feature, V8 block coverage taken
-//! after every request over the DevTools protocol, through the same pipes.
+//! around every request over the DevTools protocol, through the same pipes.
 //!
 //! The relay (`ephyra_worker.js`, run with `node -e`) answers three kinds of line:
 //! `{"cdp":n,"method":..,"params":..}` is posted to an in-process `inspector.Session`
 //! and answered `{"cdp":n,"result":..}` or `{"cdp":n,"error":".."}`; `{"load":1}`
 //! imports the module, after coverage started, and is answered `{"load":true}`; any
-//! other line is a request. Nothing listens on a port.
+//! other line is a request. Nothing listens on a port, and the relay refuses to run
+//! where the inspector already does (`--inspect` in `NODE_OPTIONS`).
 //!
 //! Before its first request a fresh worker gets `Profiler.enable`,
 //! `Profiler.startPreciseCoverage` (call counts, block coverage), `Debugger.enable`
 //! (for `Debugger.getScriptSource`) with every pause skipped (a `debugger` statement
-//! would stop the thread the session runs on), then `load`, then a first
-//! `Profiler.takePreciseCoverage`: what the module's body ran is nobody's, and only
-//! the functions it reports are kept. After each reply the driver takes coverage
-//! again (V8 resets the counts each time) and maps it to lines
-//! ([`coverage::v8`](crate::coverage::v8)), in the generic wire format.
+//! would stop the thread the session runs on), then `load`. Coverage is taken
+//! (`Profiler.takePreciseCoverage`, which resets the counts) before every request and
+//! after its reply: what ran before (the module's body, a timer an earlier request
+//! left) is no request's, and only the functions it reports are kept; what ran
+//! between is the request's. Async work a request leaves running past its reply is
+//! the next request's only if it runs while that one does. V8's ranges are mapped to
+//! lines ([`coverage::v8`](crate::coverage::v8)) and handed on in the generic wire
+//! format.
 //!
-//! What is covered: every script with a `file:` URL outside `node_modules`. A
-//! function's lines are those whose first character lies in it and in no function
-//! around it but the module body: a closure's lines are its enclosing function's.
+//! What is covered: every script with a `file:` URL outside `node_modules`.
+//!
+//! The worker is not trusted. Each line it writes is read up to 64 MiB; lone UTF-16
+//! surrogates, which JSON can carry and serde cannot, read as U+FFFD; the coverage
+//! taken before a request, and the one after, each have the call's time limit, for
+//! every DevTools call they make together; what a process may
+//! make the driver remember is bounded (scripts, lines, counters). A reply that cannot
+//! be followed (a wrong id, not JSON) ends the worker; a DevTools call that fails ends
+//! the worker process's coverage, each later input's coverage reading as missing.
 
-use std::time::Duration;
+use std::time::{
+    Duration,
+    Instant,
+};
 
 use {
     super::{
@@ -40,8 +53,7 @@ use {
 /// The relay, run with `node -e`.
 pub(super) const RELAY: &str = include_str!("ephyra_worker.js");
 
-/// The longest DevTools reply read: the coverage of every script, or a script's
-/// source.
+/// The longest relay line read: the coverage of every script, or a script's source.
 const MAX_DEVTOOLS: usize = 64 << 20;
 
 /// A Node worker process's state.
@@ -53,53 +65,109 @@ pub(super) struct Session {
     next: u64,
     #[cfg(feature = "coverage-model")]
     coverage: Option<cover::Tracker>,
+    /// Why this process's coverage was given up.
+    #[cfg(feature = "coverage-model")]
+    lost: Option<String>,
 }
 
 /// What went wrong in a DevTools call.
 #[cfg(feature = "coverage-model")]
 enum Fault {
-    /// The worker crashed, timed out or broke the framing: it is gone.
+    /// The worker crashed, timed out or broke the framing.
     Worker(FailureKind),
-    /// The call failed, or its reply was not what it should be.
+    /// Its reply cannot be followed (not JSON, a wrong id): what it writes next may be
+    /// anything.
+    Lost(String),
+    /// The call failed, or its result was not what it should be; the next reply is
+    /// still the next call's.
     Reply(String),
 }
 
 #[cfg(feature = "coverage-model")]
 impl Fault {
-    fn kind(self) -> FailureKind {
+    /// What the worker did, said after a reply it gave, when it cannot go on; or, for
+    /// a call that failed, why the coverage is lost.
+    fn after_reply(self, limit: Duration) -> Result<String, String> {
         match self {
-            Fault::Worker(kind) => kind,
-            Fault::Reply(detail) => FailureKind::Protocol { detail },
-        }
-    }
-
-    /// What it says after a reply was given: what the worker did.
-    fn after_reply(self) -> String {
-        match self {
-            Fault::Worker(FailureKind::TimedOut { after }) => {
-                format!("did not give its coverage within {}", failure::millis(after))
+            Fault::Worker(FailureKind::TimedOut { .. }) => {
+                Ok(format!("did not give its coverage within {}", failure::millis(limit)))
             },
-            Fault::Worker(kind) => kind_text(&kind),
-            Fault::Reply(detail) => format!("broke the DevTools protocol ({detail})"),
+            Fault::Worker(FailureKind::Crashed { exit }) => Ok(exit.to_string()),
+            Fault::Worker(kind) => Ok(format!("broke the protocol ({})", kind_detail(kind))),
+            Fault::Lost(detail) => Ok(format!("broke the DevTools protocol ({detail})")),
+            Fault::Reply(detail) => Err(detail),
         }
     }
 }
 
 #[cfg(feature = "coverage-model")]
-fn kind_text(kind: &FailureKind) -> String {
+fn kind_detail(kind: FailureKind) -> String {
     match kind {
-        FailureKind::Protocol { detail } => format!("broke the protocol ({detail})"),
-        FailureKind::Spawn(error) => format!("did not start ({error})"),
-        FailureKind::Crashed { exit } => format!("{exit}"),
-        FailureKind::TimedOut { after } => format!("timed out after {}", failure::millis(*after)),
+        FailureKind::Protocol { detail } => detail,
+        FailureKind::Spawn(error) => error.to_string(),
+        FailureKind::Crashed { exit } => exit.to_string(),
+        FailureKind::TimedOut { after } => format!("timed out after {}", failure::millis(after)),
     }
 }
 
-/// One line to the relay, and its reply line.
-fn exchange(live: &mut Live, line: &Value, limit: Duration) -> Result<Vec<u8>, FailureKind> {
+/// A timeout of a step of the work before a request, as the time limit of all of it.
+fn whole(kind: FailureKind, limit: Duration) -> FailureKind {
+    match kind {
+        FailureKind::TimedOut { .. } => FailureKind::TimedOut { after: limit },
+        kind => kind,
+    }
+}
+
+/// `line` with every escaped lone UTF-16 surrogate (`\ud800` alone) replaced by
+/// `�`: JavaScript strings may hold them, and `JSON.stringify` writes them so, but
+/// serde rejects them. Pairs, and everything else, are kept as they are.
+pub(super) fn well_formed(line: Vec<u8>) -> Vec<u8> {
+    if !line.windows(2).any(|w| w == b"\\u") {
+        return line;
+    }
+    let unit = |at: usize| -> Option<u16> {
+        let hex = line.get(at..at + 6)?;
+        if &hex[..2] != b"\\u" || !hex[2..].iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(&hex[2..]).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(line.len());
+    let mut i = 0;
+    while i < line.len() {
+        if line[i] != b'\\' {
+            out.push(line[i]);
+            i += 1;
+            continue;
+        }
+        match unit(i) {
+            Some(0xd800..=0xdbff)
+                if unit(i + 6).is_some_and(|l| (0xdc00..=0xdfff).contains(&l)) =>
+            {
+                out.extend_from_slice(&line[i..i + 12]);
+                i += 12;
+            },
+            Some(0xd800..=0xdfff) => {
+                out.extend_from_slice(b"\\ufffd");
+                i += 6;
+            },
+            _ => {
+                // Any other escape: its backslash and the character after it.
+                let end = (i + 2).min(line.len());
+                out.extend_from_slice(&line[i..end]);
+                i = end;
+            },
+        }
+    }
+    out
+}
+
+/// One line to the relay, and its reply line, within what is left until `deadline`.
+fn exchange(live: &mut Live, line: &Value, deadline: Instant) -> Result<Vec<u8>, FailureKind> {
     let mut request = line.to_string().into_bytes();
     request.push(b'\n');
-    live.transact(&request, limit, MAX_DEVTOOLS)
+    let left = deadline.saturating_duration_since(Instant::now());
+    live.transact(&request, left, MAX_DEVTOOLS).map(well_formed)
 }
 
 /// A DevTools call, and its result.
@@ -108,28 +176,40 @@ fn call<T: serde::de::DeserializeOwned>(
     live: &mut Live,
     method: &str,
     params: Value,
-    limit: Duration,
+    deadline: Instant,
 ) -> Result<T, Fault> {
     #[derive(Deserialize)]
-    struct Reply<T> {
+    struct Envelope {
         cdp: u64,
+    }
+    #[derive(Deserialize)]
+    struct Reply<T> {
         error: Option<String>,
         result: Option<T>,
     }
     live.node.next += 1;
     let id = live.node.next;
     let request = serde_json::json!({"cdp": id, "method": method, "params": params});
-    let line = exchange(live, &request, limit).map_err(Fault::Worker)?;
+    let line = exchange(live, &request, deadline).map_err(Fault::Worker)?;
+    match serde_json::from_slice::<Envelope>(&line) {
+        Ok(Envelope { cdp }) if cdp == id => {},
+        Ok(Envelope { cdp }) => {
+            return Err(Fault::Lost(format!("its reply to DevTools call {id} has id {cdp}")));
+        },
+        Err(e) => {
+            return Err(Fault::Lost(format!(
+                "its reply to {method} is not one: {}: {}",
+                failure::bounded(&e.to_string()),
+                failure::excerpt(&line)
+            )));
+        },
+    }
     let reply: Reply<T> = serde_json::from_slice(&line).map_err(|e| {
         Fault::Reply(format!(
-            "its reply to {method} is not one: {}: {}",
-            failure::bounded(&e.to_string()),
-            failure::excerpt(&line)
+            "its reply to {method} does not read: {}",
+            failure::bounded(&e.to_string())
         ))
     })?;
-    if reply.cdp != id {
-        return Err(Fault::Reply(format!("its reply to DevTools call {id} has id {}", reply.cdp)));
-    }
     match (reply.error, reply.result) {
         (Some(error), _) => {
             Err(Fault::Reply(format!("{method} failed: {}", failure::bounded(&error))))
@@ -139,61 +219,113 @@ fn call<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Before a fresh Node worker's first request: start coverage (with the
-/// `coverage-model` feature), then load the module. A no-op for other workers, and once
-/// done.
+/// Before a request to a Node worker: when the process is fresh, start coverage (with
+/// the `coverage-model` feature) and load the module; then take the coverage that
+/// ran since the last request's, which is no request's. All of it within `limit`. A
+/// no-op for other workers.
 pub(super) fn prepare(
     live: &mut Live,
     spec: &WorkerSpec,
     limit: Duration,
 ) -> Result<(), FailureKind> {
-    if !spec.node || live.node.loaded {
+    if !spec.node {
         return Ok(());
     }
-    live.node.loaded = true;
-    #[cfg(feature = "coverage-model")]
-    cover::start(live, limit).map_err(Fault::kind)?;
-    let line = exchange(live, &serde_json::json!({"load": 1}), limit)?;
-    #[derive(Deserialize)]
-    struct Loaded {
-        load: bool,
-    }
-    match serde_json::from_slice::<Loaded>(&line) {
-        Ok(Loaded { load: true }) => {},
-        _ => {
+    let deadline = super::later(limit);
+    if !live.node.loaded {
+        live.node.loaded = true;
+        #[cfg(feature = "coverage-model")]
+        {
+            let started = cover::start(live, deadline);
+            give_up_on(live, started, limit)?;
+            if live.node.lost.is_none() {
+                let cwd = spec.cwd.clone().unwrap_or_default();
+                live.node.coverage = Some(cover::Tracker::new(cwd));
+            }
+        }
+        let line = exchange(live, &serde_json::json!({"load": 1}), deadline)
+            .map_err(|kind| whole(kind, limit))?;
+        #[derive(Deserialize)]
+        struct Loaded {
+            load: bool,
+        }
+        if !matches!(serde_json::from_slice::<Loaded>(&line), Ok(Loaded { load: true })) {
             return Err(FailureKind::Protocol {
                 detail: format!(
                     "its reply to load is not {{\"load\":true}}: {}",
                     failure::excerpt(&line)
                 ),
             });
-        },
+        }
     }
     #[cfg(feature = "coverage-model")]
-    {
-        let cwd = spec.cwd.clone().unwrap_or_default();
-        live.node.coverage = Some(cover::Tracker::new(cwd));
-        // What the module's body ran belongs to no request: only its table is kept.
-        cover::take(live, limit, false).map_err(Fault::kind)?;
+    if live.node.coverage.is_some() {
+        let taken = cover::take(live, deadline, false).map(|_| ());
+        give_up_on(live, taken, limit)?;
     }
     Ok(())
 }
 
-/// After a reply from a Node worker that takes coverage: the coverage of the request,
-/// in the wire format, in place of the reply's own `ephyra` key (the relay sends
-/// none); `ephyra` as it is for any other worker. An error says what the worker did
-/// (it crashed after its reply, say), and leaves it to be torn down.
+/// A coverage step before a request: a failed call ends this process's coverage, and
+/// anything worse is the worker's failure.
+#[cfg(feature = "coverage-model")]
+fn give_up_on(
+    live: &mut Live,
+    step: Result<(), Fault>,
+    limit: Duration,
+) -> Result<(), FailureKind> {
+    match step {
+        Ok(()) => Ok(()),
+        Err(Fault::Reply(why)) => {
+            live.node.coverage = None;
+            live.node.lost = Some(why);
+            Ok(())
+        },
+        Err(Fault::Worker(kind)) => Err(whole(kind, limit)),
+        Err(Fault::Lost(detail)) => Err(FailureKind::Protocol { detail }),
+    }
+}
+
+/// A request's coverage, after its reply.
+#[cfg_attr(not(feature = "coverage-model"), allow(dead_code))]
+pub(super) enum Covered {
+    /// In the wire format: the reply's own `ephyra` key for a worker that is not Node,
+    /// what V8 took for one that is.
+    Wire(Option<Value>),
+    /// Lost, for this reason; the worker goes on.
+    Missing(String),
+}
+
+/// After a reply: the request's coverage. An error says what the worker did that ends
+/// it (it crashed after its reply, say), and leaves it to be torn down.
 pub(super) fn coverage(
     live: &mut Live,
     ephyra: Option<Value>,
     limit: Duration,
-) -> Result<Option<Value>, String> {
+) -> Result<Covered, String> {
     #[cfg(feature = "coverage-model")]
-    if live.node.coverage.is_some() {
-        return cover::take(live, limit, true).map(Some).map_err(Fault::after_reply);
+    {
+        if live.node.coverage.is_some() {
+            return match cover::take(live, super::later(limit), true) {
+                Ok(wire) => Ok(Covered::Wire(Some(wire))),
+                Err(fault) => {
+                    match fault.after_reply(limit) {
+                        Ok(what) => Err(what),
+                        Err(why) => {
+                            live.node.coverage = None;
+                            live.node.lost = Some(why.clone());
+                            Ok(Covered::Missing(why))
+                        },
+                    }
+                },
+            };
+        }
+        if let Some(lost) = &live.node.lost {
+            return Ok(Covered::Missing(format!("the worker's coverage was lost earlier: {lost}")));
+        }
     }
     let _ = (live, limit);
-    Ok(ephyra)
+    Ok(Covered::Wire(ephyra))
 }
 
 #[cfg(feature = "coverage-model")]
@@ -208,7 +340,7 @@ mod cover {
             Path,
             PathBuf,
         },
-        time::Duration,
+        time::Instant,
     };
 
     use {
@@ -228,7 +360,9 @@ mod cover {
         },
     };
 
-    /// The most scripts one worker process may have tracked.
+    /// The longest script id kept: V8's are decimal numbers.
+    const MAX_ID: usize = 20;
+    /// The most scripts one worker process may have tracked, or failed to.
     const MAX_SCRIPTS: usize = 100_000;
     /// The most lines of code of all scripts one worker process may have tracked.
     const MAX_LINES: usize = 4_000_000;
@@ -273,7 +407,7 @@ mod cover {
     /// format has it.
     pub(super) struct Tracker {
         cwd: PathBuf,
-        /// By script id; `None` for a script not tracked.
+        /// By script id; `None` for one whose source V8 did not give.
         scripts: HashMap<String, Option<Tracked>>,
         files: HashMap<String, usize>,
         lines: usize,
@@ -303,6 +437,8 @@ mod cover {
         fn path_of(url: &str) -> Option<String> {
             let rest = url.strip_prefix("file://")?;
             let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+            // A query or a fragment (a loader's cache key) is not the file's.
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
             if !rest.starts_with('/') {
                 return None;
             }
@@ -409,7 +545,8 @@ mod cover {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'%' {
-                let hex = text.get(i + 1..i + 3)?;
+                let hex =
+                    text.get(i + 1..i + 3).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))?;
                 out.push(u8::from_str_radix(hex, 16).ok()?);
                 i += 3;
             } else {
@@ -421,29 +558,37 @@ mod cover {
     }
 
     /// Start V8 coverage, and the debugger for script sources, never pausing.
-    pub(super) fn start(live: &mut Live, limit: Duration) -> Result<(), Fault> {
-        call::<Value>(live, "Profiler.enable", json!({}), limit)?;
+    pub(super) fn start(live: &mut Live, deadline: Instant) -> Result<(), Fault> {
+        call::<Value>(live, "Profiler.enable", json!({}), deadline)?;
         let precise = json!({"callCount": true, "detailed": true});
-        call::<Value>(live, "Profiler.startPreciseCoverage", precise, limit)?;
-        call::<Value>(live, "Debugger.enable", json!({}), limit)?;
-        call::<Value>(live, "Debugger.setSkipAllPauses", json!({"skip": true}), limit)?;
+        call::<Value>(live, "Profiler.startPreciseCoverage", precise, deadline)?;
+        call::<Value>(live, "Debugger.enable", json!({}), deadline)?;
+        call::<Value>(live, "Debugger.setSkipAllPauses", json!({"skip": true}), deadline)?;
         Ok(())
     }
 
     /// Take the coverage since the last take, and map it: when `hits`, the `ephyra`
     /// key of a reply in the wire format, with the table added since the last one and
     /// what ran; else nothing, the table waiting for the next.
-    pub(super) fn take(live: &mut Live, limit: Duration, hits: bool) -> Result<Value, Fault> {
-        let taken: Taken = call(live, "Profiler.takePreciseCoverage", json!({}), limit)?;
+    pub(super) fn take(live: &mut Live, deadline: Instant, hits: bool) -> Result<Value, Fault> {
+        let taken: Taken = call(live, "Profiler.takePreciseCoverage", json!({}), deadline)?;
         let Some(mut tracker) = live.node.coverage.take() else {
             return Ok(Value::Null);
         };
         let mut ran = Vec::new();
         for script in taken.result {
+            // Only scripts the coverage tracks, under ids shaped as V8's, are kept.
+            let Some(path) = Tracker::path_of(&script.url) else {
+                continue;
+            };
+            if script.id.len() > MAX_ID || !script.id.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
             let tracked = match tracker.scripts.remove(&script.id) {
                 Some(tracked) => tracked,
+                None if tracker.scripts.len() >= MAX_SCRIPTS => continue,
                 None => {
-                    match track(live, &mut tracker, &script, limit) {
+                    match track(live, &mut tracker, &script, path, deadline) {
                         Ok(tracked) => tracked,
                         Err(fault) => {
                             live.node.coverage = Some(tracker);
@@ -452,12 +597,11 @@ mod cover {
                     }
                 },
             };
-            if let Some(mut tracked) = tracked {
+            let tracked = tracked.map(|mut tracked| {
                 tracker.map(&mut tracked, &script.functions, hits.then_some(&mut ran));
-                tracker.scripts.insert(script.id, Some(tracked));
-            } else if tracker.scripts.len() < MAX_SCRIPTS {
-                tracker.scripts.insert(script.id, None);
-            }
+                tracked
+            });
+            tracker.scripts.insert(script.id, tracked);
         }
         if !hits {
             // The table waits for the next reply.
@@ -479,30 +623,33 @@ mod cover {
         Ok(json!({"cov": cov}))
     }
 
-    /// A script seen for the first time: its source and lines when it is tracked.
+    /// A script seen for the first time, at `path`: its source and lines, or `None`
+    /// when V8 does not give its source or the process's line budget is spent.
     fn track(
         live: &mut Live,
         tracker: &mut Tracker,
         script: &ScriptCoverage,
-        limit: Duration,
+        path: String,
+        deadline: Instant,
     ) -> Result<Option<Tracked>, Fault> {
-        let Some(path) = Tracker::path_of(&script.url) else {
-            return Ok(None);
-        };
-        if tracker.scripts.len() >= MAX_SCRIPTS || tracker.lines >= MAX_LINES {
+        if tracker.lines >= MAX_LINES {
             return Ok(None);
         }
         let source = match call::<Source>(
             live,
             "Debugger.getScriptSource",
             json!({"scriptId": script.id}),
-            limit,
+            deadline,
         ) {
             Ok(source) => source,
-            // A script whose source V8 does not give is not tracked.
             Err(Fault::Reply(_)) => return Ok(None),
             Err(fault) => return Err(fault),
         };
+        // The budget is checked before the lines are kept, not after.
+        let most = source.text.bytes().filter(|&b| b == b'\n').count() + 1;
+        if tracker.lines.saturating_add(most) > MAX_LINES {
+            return Ok(None);
+        }
         let lines = Script::new(&source.text);
         tracker.lines += lines.lines().len();
         let file = match tracker.files.get(&path) {
@@ -646,6 +793,129 @@ exports.classify = function (x) {
             assert!(source.health().is_empty(), "{:?}", source.health());
             assert_eq!(worker.stats().spawns, 1);
             assert!(worker.warnings().is_empty(), "{:?}", worker.warnings());
+        }
+
+        const CLASSES: &str = "\
+class A {
+  x = 1;
+  m(y) {
+    return y + this.x;
+  }
+  static s() {
+    return 2;
+  }
+}
+let leaked = 0;
+function leak() {
+  leaked += 1;
+}
+module.exports = (input) => {
+  if (input === 'timer') {
+    setTimeout(leak, 20);
+  }
+  return new A().m(1);
+};
+";
+
+        /// A class's methods own their lines, not the synthetic function V8 makes of
+        /// its fields (whose range is the whole class body); and a timer a request
+        /// leaves behind, which fires before the next request, is no request's.
+        #[test]
+        fn methods_own_their_lines_and_timers_are_no_requests() {
+            use crate::coverage::{
+                CaseCoverage,
+                CoverageSource,
+            };
+            if !node_ready() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("cls.js"), CLASSES).unwrap();
+            let spec = crate::worker::WorkerSpec::node("cls.js").cwd(dir.path()).state_dir(None);
+            let mut worker = crate::worker::Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+            let source = std::sync::Arc::clone(&worker.coverage);
+            let mut run = |input: &str| {
+                assert!(source.begin_case().is_empty(), "nothing between inputs");
+                let got: u32 = worker.call(&input).unwrap_or_else(|f| f.fail());
+                assert_eq!(got, 2);
+                match source.end_case() {
+                    CaseCoverage::Hits(delta) => {
+                        lines_hit(&source.model(), &delta)
+                            .into_iter()
+                            .map(|(_, l)| l)
+                            .collect::<Vec<_>>()
+                    },
+                    CaseCoverage::Missing(why) => panic!("missing coverage for {input:?}: {why}"),
+                }
+            };
+            assert_eq!(run("timer"), [3, 4, 15, 16, 18]);
+            // The timer fires now, between the requests.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(run("plain"), [3, 4, 15, 18], "lines 11 and 12, leak's, are no request's");
+            let model = source.model();
+            let mut owners: Vec<(String, Vec<u32>)> = Vec::new();
+            for (index, function) in model.functions().iter().enumerate() {
+                let lines =
+                    model.mapped(index).unwrap().regions.iter().map(|r| r.start_line).collect();
+                owners.push((function.name.clone(), lines));
+            }
+            owners.sort();
+            // Line 2, a field, and line 6, `static s()` before s's own range, are no
+            // function's.
+            let expected = [
+                ("cls::leak", vec![11, 12]),
+                ("cls::m", vec![3, 4]),
+                ("cls::module::exports", vec![15, 16, 18]),
+                ("cls::s", vec![7]),
+            ];
+            let expected: Vec<(String, Vec<u32>)> =
+                expected.into_iter().map(|(n, l)| (n.to_string(), l)).collect();
+            assert_eq!(owners, expected);
+        }
+
+        /// Lone surrogates read as U+FFFD: in V8's function names (here an object's
+        /// method named by one) and in outputs (half of an astral character).
+        #[test]
+        fn lone_surrogates_do_not_break_the_protocol() {
+            use crate::coverage::{
+                CaseCoverage,
+                CoverageSource,
+            };
+            if !node_ready() {
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let module = "const o = {\n  '\\ud800'(x) {\n    return x;\n  },\n};\nmodule.exports = \
+                          (x) => {\n  return [o['\\ud800'](x), '\u{1f600}'.slice(0, 1)];\n};\n";
+            std::fs::write(dir.path().join("lone.js"), module).unwrap();
+            let spec = crate::worker::WorkerSpec::node("lone.js").cwd(dir.path()).state_dir(None);
+            let mut worker = crate::worker::Worker::spawn(spec).unwrap_or_else(|f| f.fail());
+            let source = std::sync::Arc::clone(&worker.coverage);
+            source.begin_case();
+            let got: (u32, String) = worker.call(&5).unwrap_or_else(|f| f.fail());
+            assert_eq!(got, (5, "\u{fffd}".to_string()));
+            let CaseCoverage::Hits(delta) = source.end_case() else {
+                panic!("missing coverage");
+            };
+            let lines: Vec<u32> =
+                lines_hit(&source.model(), &delta).into_iter().map(|(_, l)| l).collect();
+            assert_eq!(lines, [2, 3, 7]);
+            assert!(source.model().functions().iter().any(|f| f.name == "lone::\u{fffd}"));
+            assert_eq!(worker.stats().spawns, 1);
+        }
+
+        #[test]
+        fn well_formed_replaces_lone_surrogates_only() {
+            let w = |s: &str| {
+                String::from_utf8(super::super::well_formed(s.as_bytes().to_vec())).unwrap()
+            };
+            assert_eq!(w(r#""\ud800""#), r#""\ufffd""#);
+            assert_eq!(w(r#""\udc00\ud83d""#), r#""\ufffd\ufffd""#);
+            assert_eq!(w(r#""\ud83d\ude00""#), r#""\ud83d\ude00""#, "a pair is kept");
+            assert_eq!(w(r#""\\ud800""#), r#""\\ud800""#, "an escaped backslash");
+            assert_eq!(w(r#""\u0041\ud800x""#), r#""\u0041\ufffdx""#);
+            assert_eq!(w(r#""\ud80""#), r#""\ud80""#, "not an escape: left to the parser");
+            assert_eq!(w("plain \\"), "plain \\");
         }
 
         #[test]

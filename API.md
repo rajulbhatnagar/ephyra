@@ -395,7 +395,9 @@ function (`module.exports`, `default` or `handle`) takes each input; a throw bec
 output `{"exception","message"}`. Its `coverage_source()` reports each request's lines
 with block counts (`coverage source: node (block counts)`), from V8's precise coverage
 taken over the DevTools protocol through the worker's stdio: no port is opened. Covered:
-`file:` scripts outside `node_modules`; module bodies run at load and are no input's.
+`file:` scripts outside `node_modules`, functions named by their path below the worker's
+working directory; what runs outside a request (a module body at load, a timer between
+requests) is no input's. The worker refuses to start when the inspector listens on a port.
 
 ## The `ephyra` command
 

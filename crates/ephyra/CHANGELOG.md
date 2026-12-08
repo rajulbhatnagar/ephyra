@@ -219,8 +219,10 @@ All notable changes to `ephyra` are documented here. The format follows
   own stdin and stdout to an in-process inspector session, so no port is
   opened; the driver maps V8's UTF-16 ranges to lines itself, a line taking the
   count of the innermost range around its first non-blank character. Scripts
-  outside `node_modules` with a `file:` URL are covered; what a module's body
-  runs at load is no input's.
+  outside `node_modules` with a `file:` URL are covered, named by their path
+  below the worker's working directory; what runs outside a request (a module's
+  body at load, a timer between requests) is no input's. The relay refuses to
+  start when the inspector listens on a port (`--inspect`).
 - `#[ephyra(max_depth = N)]` on a type with `#[derive(Arbitrary)]` bounds a
   recursive type (fields `Box<Self>`, `Vec<Self>` or `Option<Box<Self>>`): at
   depth `N` a variant with a `Box<Self>` field is not chosen, a `Vec<Self>`

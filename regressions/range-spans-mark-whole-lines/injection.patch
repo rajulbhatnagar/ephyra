@@ -1,9 +1,8 @@
 diff --git a/crates/ephyra/src/coverage/v8.rs b/crates/ephyra/src/coverage/v8.rs
-index 060c000..9586a25 100644
 --- a/crates/ephyra/src/coverage/v8.rs
 +++ b/crates/ephyra/src/coverage/v8.rs
-@@ -122,8 +122,15 @@ impl Script {
-     /// non-blank character (the shortest; of equal ones, the last), by index.
+@@ -135,8 +135,15 @@
+     /// character (the shortest; of equal ones, the last), by index.
      pub(crate) fn counts(&self, functions: &[Function]) -> Vec<(usize, u64)> {
          let blocks: Vec<Block> = functions.iter().flat_map(|f| f.ranges.iter().copied()).collect();
 -        let spans: Vec<Option<(u64, u64)>> =
