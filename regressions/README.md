@@ -72,6 +72,7 @@ touched and uncommitted changes are tested as they are. It builds in
 | [`settings-before-config-ignored`](settings-before-config-ignored) | #55 | config-precedence | Doğaç Eldenk | Bruno Volpato (#81) |
 | [`silent-passing-report`](silent-passing-report) | | report-visibility | Bruno Volpato | Bruno Volpato (#82) |
 | [`cpp-names-stay-mangled`](cpp-names-stay-mangled) | | report-function-names | (multi-language RFC spike) | Rajul Bhatnagar |
+| [`unbracketed-coverage-credited-to-a-case`](unbracketed-coverage-credited-to-a-case) | | report-coverage-source | (injected, never shipped) | never shipped |
 
 These properties catch the injected bugs.
 
@@ -91,6 +92,7 @@ These properties catch the injected bugs.
 - [`moving_config_preserves_the_expansion`](../crates/ephyra-macros/src/lib.rs) catches `settings-before-config-ignored`, the same contract for the macro's layer: over every order of the arguments, `#[ephyra::test]` applies its settings over `config` in the order written.
 - [`profile_names_read_demangled_and_distinct`](../crates/ephyra/src/coverage/names.rs) catches `cpp-names-stay-mangled`: over generated Itanium, Rust, C, corrupt and pathological profile names (and the host's libstdc++ symbols, when there is one), names never panic, C++ reads demangled with its file kept, a symbol no demangler accepts comes back unchanged, and distinct functions read distinctly.
 - [`passing_output_follows_harness_flags`](../crates/ephyra/tests/passing_report.rs) catches `silent-passing-report`: in every capture mode of the Rust test harness, a passing test shows its report on request and its warnings always.
+- [`what_a_coverage_report_says_is_true`](../crates/ephyra/tests/report_contract.rs) (module `source`) catches `unbracketed-coverage-credited-to-a-case`: for a generated coverage source, what the report, the targets and the grid say about each input's coverage is what that input ran, and coverage from calls the runner did not bracket is the run's, never an input's. The bug was introduced only to test the property and never shipped.
 
 ## An entry
 
