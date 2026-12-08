@@ -15,29 +15,44 @@ use std::{
 
 use super::mapping::uleb;
 
+/// The most bytes of names [`parse`] inflates, over all chunks: the names
+/// section of a binary or a profile need not be trusted.
+pub(crate) const MAX_NAMES: usize = 1 << 30;
+
 /// Parse the `__llvm_prf_names` blob: a sequence of chunks, each
 /// `uleb128 uncompressed_size, uleb128 compressed_size, bytes`, where a
 /// compressed size of zero means the bytes are plain and otherwise they are
-/// zlib-compressed. Names within a chunk are separated by `\x01`.
+/// zlib-compressed. Names within a chunk are separated by `\x01`. A chunk
+/// inflates to at most the size it declares, and all of them to at most
+/// [`MAX_NAMES`] bytes; one that would inflate further gives no names.
 pub(crate) fn parse(blob: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
     let mut pos = 0;
+    let mut budget = MAX_NAMES;
     while pos < blob.len() {
         let Ok((uncompressed, next)) = uleb(blob, pos) else { break };
         let Ok((compressed, next)) = uleb(blob, next) else { break };
+        let declared = usize::try_from(uncompressed).unwrap_or(usize::MAX);
         let (chunk, after) = if compressed == 0 {
-            let end = (next + uncompressed as usize).min(blob.len());
+            let end = next.saturating_add(declared).min(blob.len());
             (blob[next..end].to_vec(), end)
         } else {
-            let end = (next + compressed as usize).min(blob.len());
+            let packed = usize::try_from(compressed).unwrap_or(usize::MAX);
+            let end = next.saturating_add(packed).min(blob.len());
+            let limit = declared.min(budget);
             let inflated =
-                miniz_oxide::inflate::decompress_to_vec_zlib(&blob[next..end]).unwrap_or_default();
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&blob[next..end], limit)
+                    .unwrap_or_default();
             (inflated, end)
         };
+        budget = budget.saturating_sub(chunk.len());
         for name in chunk.split(|b| *b == 1).filter(|n| !n.is_empty()) {
             names.push(String::from_utf8_lossy(name).into_owned());
         }
         pos = after;
+        if budget == 0 {
+            break;
+        }
     }
     names
 }
@@ -914,6 +929,43 @@ mod tests {
         assert_eq!(names, vec!["main", "foo::bar"]);
         let map = by_ref(&names);
         assert_eq!(map[&name_ref(b"main")], "main");
+    }
+
+    /// A chunk inflates to at most the size it declares: a few hundred bytes
+    /// that would inflate to megabytes give no names instead.
+    #[test]
+    fn a_chunk_inflates_no_further_than_its_declared_size() {
+        let bomb = vec![b'a'; 8 << 20];
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bomb, 10);
+        assert!(compressed.len() < 64 << 10, "{} bytes", compressed.len());
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, 16);
+        put_uleb(&mut blob, compressed.len() as u64);
+        blob.extend_from_slice(&compressed);
+        let names = parse(&blob);
+        assert!(
+            names.iter().map(String::len).sum::<usize>() <= 16,
+            "{} bytes of names from a chunk declaring 16",
+            names.iter().map(String::len).sum::<usize>()
+        );
+        // A declared size too large to be one is no chunk either, not a panic.
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, u64::MAX);
+        put_uleb(&mut blob, 0);
+        blob.extend_from_slice(b"main");
+        assert!(parse(&blob).len() <= 1);
+    }
+
+    fn put_uleb(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
     }
 
     #[test]
