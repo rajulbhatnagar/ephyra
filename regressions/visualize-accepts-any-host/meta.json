@@ -1,0 +1,29 @@
+{
+ "id": "visualize-accepts-any-host",
+ "title": "ephyra visualize serves any Host and takes POSTs from any localhost port",
+ "class": "server-exposure",
+ "symptom": "security",
+ "issue": null,
+ "cause": "The server never read the Host header, so a DNS-rebinding page could read its pages and run log, and its Origin check matched the prefix http://127.0.0.1: or http://localhost:, so a page on any other local port could start runs and write targets.",
+ "reported_by": "Rajul Bhatnagar (review of ephyra visualize)",
+ "fixed_by": "Rajul Bhatnagar",
+ "oracles": [
+  {
+   "package": "ephyra-cli",
+   "target": "test:serve_contract",
+   "name": "visualize_answers_only_requests_addressed_to_itself"
+  }
+ ],
+ "regression": [
+  {
+   "package": "ephyra-cli",
+   "target": "lib",
+   "name": "serve::tests::a_rebound_name_gets_nothing"
+  },
+  {
+   "package": "ephyra-cli",
+   "target": "lib",
+   "name": "serve::tests::another_local_port_cannot_post"
+  }
+ ]
+}

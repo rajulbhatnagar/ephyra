@@ -30,7 +30,12 @@
 //!
 //! The server binds to `127.0.0.1` only and speaks plain HTTP/1.1 from
 //! the standard library. The only thing it ever starts is `cargo`, on
-//! request, one run at a time; cross-site requests are refused by origin.
+//! request, one run at a time. Every request must name the server in its
+//! `Host` (`127.0.0.1`, `localhost` or `[::1]`, with the bound port), so a
+//! page that reaches it through another name (DNS rebinding) is refused;
+//! a POST that carries an `Origin` must come from the origin it is
+//! addressed to (`http://` and that `Host`), so pages served by other local
+//! ports or names cannot start runs.
 
 use std::{
     collections::{
@@ -228,6 +233,8 @@ impl RunLog {
 
 struct State {
     options: Options,
+    /// The port the listener is bound to: requests must name it.
+    port: u16,
     stop: Arc<AtomicBool>,
     run: Mutex<Option<RunLog>>,
     /// Workspace members and their features, from `cargo metadata`, read
@@ -374,6 +381,7 @@ pub fn start(options: Options) -> io::Result<Server> {
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(State {
         options,
+        port: addr.port(),
         stop: stop.clone(),
         run: Mutex::new(None),
         members: Mutex::new(None),
@@ -402,7 +410,10 @@ pub fn start(options: Options) -> io::Result<Server> {
 struct Request {
     method: String,
     path: String,
-    origin: Option<String>,
+    /// Every `Host` header, lowercased (one, if the request is well formed).
+    hosts: Vec<String>,
+    /// Every `Origin` header, lowercased.
+    origins: Vec<String>,
     body: Vec<u8>,
 }
 
@@ -416,7 +427,8 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Request>
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/").to_string();
     let mut content_length = 0usize;
-    let mut origin = None;
+    let mut hosts = Vec::new();
+    let mut origins = Vec::new();
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
@@ -425,8 +437,10 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Request>
         let lower = line.to_ascii_lowercase();
         if let Some(value) = lower.strip_prefix("content-length:") {
             content_length = value.trim().parse().unwrap_or(0);
+        } else if let Some(value) = lower.strip_prefix("host:") {
+            hosts.push(value.trim().to_string());
         } else if let Some(value) = lower.strip_prefix("origin:") {
-            origin = Some(value.trim().to_string());
+            origins.push(value.trim().to_string());
         }
     }
     if content_length > 1 << 20 {
@@ -434,7 +448,7 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> io::Result<Option<Request>
     }
     let mut body = vec![0; content_length];
     reader.read_exact(&mut body)?;
-    Ok(Some(Request { method, path, origin, body }))
+    Ok(Some(Request { method, path, hosts, origins, body }))
 }
 
 fn respond(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> io::Result<()> {
@@ -461,14 +475,37 @@ fn respond_json(stream: &mut TcpStream, status: u16, value: Value) -> io::Result
     respond(stream, status, "application/json", value.to_string().as_bytes())
 }
 
+/// Whether `authority` (a `Host` value, or an origin without its scheme)
+/// names this server: a loopback name with the bound `port`, which a browser
+/// leaves out only when it is 80. Exact, so a trailing dot, another port or
+/// a name that merely contains `localhost` does not count.
+fn names_this_server(authority: &str, port: u16) -> bool {
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|name| {
+        authority.eq_ignore_ascii_case(&format!("{name}:{port}"))
+            || (port == 80 && authority.eq_ignore_ascii_case(name))
+    })
+}
+
+/// A browser always sends `Host`, and sends the name it resolved, so a page
+/// that reached the server through a rebound DNS name is refused here. A
+/// request with no `Host`, or with several, is refused too.
+fn addressed_to_this_server(request: &Request, port: u16) -> bool {
+    matches!(request.hosts.as_slice(), [host] if names_this_server(host, port))
+}
+
 /// A browser sends `Origin` on every cross-site POST; only the page itself
-/// (same origin) and non-browser clients (no header) may change state.
-fn same_origin(request: &Request) -> bool {
-    match &request.origin {
-        None => true,
-        Some(origin) => {
-            origin.starts_with("http://127.0.0.1:") || origin.starts_with("http://localhost:")
+/// and non-browser clients (no header) may change state. The page itself is
+/// the origin the request is addressed to: `http://` and the request's own
+/// `Host`, which must name this server. So a page on another port, or on
+/// another loopback name (`[::1]` with the same port can be another
+/// process), is refused.
+fn same_origin(request: &Request, port: u16) -> bool {
+    match (request.origins.as_slice(), request.hosts.as_slice()) {
+        ([], _) => true,
+        ([origin], [host]) => {
+            names_this_server(host, port) && origin.strip_prefix("http://") == Some(host.as_str())
         },
+        _ => false,
     }
 }
 
@@ -478,7 +515,10 @@ fn handle(stream: TcpStream, state: &Arc<State>) -> io::Result<()> {
     let Some(request) = read_request(&mut reader)? else {
         return Ok(());
     };
-    if request.method == "POST" && !same_origin(&request) {
+    if !addressed_to_this_server(&request, state.port) {
+        return respond(&mut stream, 403, "text/plain", b"requests must name this server in Host");
+    }
+    if request.method == "POST" && !same_origin(&request, state.port) {
         return respond(&mut stream, 403, "text/plain", b"cross-site requests are refused");
     }
     match (request.method.as_str(), request.path.as_str()) {
@@ -1108,7 +1148,18 @@ const INDEX: &str = include_str!("serve.html");
 mod tests {
     use super::*;
 
+    /// `raw` as the server's own page would send it: with `Host: 127.0.0.1:<port>`
+    /// after the request line, unless `raw` names a host itself.
     fn request(addr: SocketAddr, raw: &str) -> (u16, String) {
+        if raw.to_ascii_lowercase().contains("\r\nhost:") {
+            return raw_request(addr, raw);
+        }
+        let (line, rest) = raw.split_once("\r\n").unwrap();
+        raw_request(addr, &format!("{line}\r\nHost: {addr}\r\n{rest}"))
+    }
+
+    /// `raw`, byte for byte.
+    fn raw_request(addr: SocketAddr, raw: &str) -> (u16, String) {
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         stream.write_all(raw.as_bytes()).unwrap();
@@ -1174,7 +1225,7 @@ mod tests {
         let server = start(Options { dir: dir.clone(), port: 0, ..Options::default() }).unwrap();
         let addr = server.addr();
 
-        let (status, body) = request(addr, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        let (status, body) = request(addr, "GET / HTTP/1.1\r\n\r\n");
         assert_eq!(status, 200);
         assert!(body.contains("/api/state"), "{body}");
 
@@ -1220,7 +1271,9 @@ mod tests {
         // Events: connect, change a page, expect a `pages` event.
         let mut stream = TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        stream.write_all(b"GET /api/events HTTP/1.1\r\n\r\n").unwrap();
+        stream
+            .write_all(format!("GET /api/events HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
+            .unwrap();
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
@@ -1240,6 +1293,75 @@ mod tests {
         }
         assert_eq!(saw, "data: pages");
         drop(reader);
+        server.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A DNS-rebinding page reaches the server under its own name: it gets no page, no run
+    /// log and no state, and cannot change any.
+    #[test]
+    fn a_rebound_name_gets_nothing() {
+        let dir = temp_dir("rebound");
+        fs::write(dir.join("coverage/demo.html"), "<html>demo page</html>").unwrap();
+        let server = start(Options { dir: dir.clone(), port: 0, ..Options::default() }).unwrap();
+        let addr = server.addr();
+        let port = addr.port();
+        for path in ["/", "/grid/demo.html", "/api/run", "/api/state", "/api/events"] {
+            let get =
+                |host: &str| request(addr, &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+            assert_eq!(get(&format!("evil.example:{port}")).0, 403, "{path}");
+            assert_eq!(raw_request(addr, &format!("GET {path} HTTP/1.1\r\n\r\n")).0, 403, "{path}");
+        }
+        let body = "{\"file\":\"src/lib.rs\",\"begin_line\":3,\"end_line\":4}";
+        let rebound =
+            format!("Host: evil.example:{port}\r\nOrigin: http://evil.example:{port}\r\n");
+        assert_eq!(post(addr, "/api/targets", body, &rebound).0, 403);
+        assert!(!dir.join("targets.jsonl").exists());
+        for host in
+            [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")]
+        {
+            let (status, page) =
+                request(addr, &format!("GET /grid/demo.html HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+            assert_eq!((status, page.as_str()), (200, "<html>demo page</html>"), "{host}");
+        }
+        server.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Another server on localhost is another origin: its page cannot start runs or write
+    /// targets, whichever local name it uses.
+    #[test]
+    fn another_local_port_cannot_post() {
+        let dir = temp_dir("other-port");
+        // A run that gets through must not start a real cargo.
+        let cargo = dir.join("no-such-cargo");
+        let server =
+            start(Options { dir: dir.clone(), port: 0, cargo, ..Options::default() }).unwrap();
+        let addr = server.addr();
+        let port = addr.port();
+        let other = port.wrapping_add(1);
+        let host = format!("Host: 127.0.0.1:{port}\r\n");
+        let body = "{\"file\":\"src/lib.rs\",\"begin_line\":3,\"end_line\":4}";
+        for origin in [
+            format!("http://127.0.0.1:{other}"),
+            format!("http://localhost:{other}"),
+            "http://localhost".to_string(),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+            format!("https://127.0.0.1:{port}"),
+            "null".to_string(),
+        ] {
+            let headers = format!("{host}Origin: {origin}\r\n");
+            for path in ["/api/targets", "/api/targets/clear", "/api/run", "/api/discover"] {
+                assert_eq!(post(addr, path, body, &headers).0, 403, "{origin} {path}");
+            }
+        }
+        // Two origins, even both right, are not one page.
+        let own = format!("Origin: http://127.0.0.1:{port}\r\n");
+        assert_eq!(post(addr, "/api/targets", body, &format!("{host}{own}{own}")).0, 403);
+        assert!(!dir.join("targets.jsonl").exists());
+        assert_eq!(request(addr, &format!("GET /api/run HTTP/1.1\r\n{host}\r\n")).1, "null");
+        assert_eq!(post(addr, "/api/targets", body, &format!("{host}{own}")).0, 200);
         server.stop();
         let _ = fs::remove_dir_all(&dir);
     }

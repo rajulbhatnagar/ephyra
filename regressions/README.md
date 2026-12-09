@@ -74,6 +74,7 @@ touched and uncommitted changes are tested as they are. It builds in
 | [`cpp-names-stay-mangled`](cpp-names-stay-mangled) | | report-function-names | (multi-language RFC spike) | Rajul Bhatnagar |
 | [`unbracketed-coverage-credited-to-a-case`](unbracketed-coverage-credited-to-a-case) | | report-coverage-source | (injected, never shipped) | never shipped |
 | [`profraw-v11-rejected`](profraw-v11-rejected) | | report-coverage-source | (injected, never shipped) | never shipped |
+| [`visualize-accepts-any-host`](visualize-accepts-any-host) | | server-exposure | Rajul Bhatnagar | Rajul Bhatnagar |
 
 These properties catch the injected bugs.
 
@@ -95,6 +96,7 @@ These properties catch the injected bugs.
 - [`passing_output_follows_harness_flags`](../crates/ephyra/tests/passing_report.rs) catches `silent-passing-report`: in every capture mode of the Rust test harness, a passing test shows its report on request and its warnings always.
 - [`what_a_coverage_report_says_is_true`](../crates/ephyra/tests/report_contract.rs) (module `source`) catches `unbracketed-coverage-credited-to-a-case`: for a generated coverage source, what the report, the targets and the grid say about each input's coverage is what that input ran, and coverage from calls the runner did not bracket is the run's, never an input's. The bug was introduced only to test the property and never shipped.
 - [`headers_are_read_or_refused`](../crates/ephyra/src/coverage/profraw.rs) catches `profraw-v11-rejected`: over generated raw profiles of versions 10 and 11, of other versions and corrupt ones, the reader never panics, refuses every version not in its table, reads every intact profile of one that is back to its records, and every function's counters lie inside the counter section. The bug (a version table without 11, as in the PostgreSQL case study's parser) was injected only to test the property and never shipped.
+- [`visualize_answers_only_requests_addressed_to_itself`](../crates/ephyra-cli/tests/serve_contract.rs) catches `visualize-accepts-any-host`: over generated `Host` and `Origin` values (loopback names in other cases, trailing dots, unbracketed IPv6, look-alike names, neighbouring ports, the bound port with a suffix, no port, `null`, two headers), `ephyra visualize` serves a request on any route (but `/api/events`, which streams) only when its one `Host` names it with the bound port, and changes state only for a POST whose `Origin` is `http://` and that `Host`, or that has none.
 
 ## An entry
 
@@ -108,7 +110,7 @@ These properties catch the injected bugs.
 |---|---|
 | `id` | the directory's name: what went wrong, in a few words |
 | `title` | one line, as an issue title |
-| `class` | the contract the bug breaks, shared by its siblings: `generator-domain`, `generator-spread`, `shrink-support`, `shrink-progress`, `shrink-termination`, `replay-isolation`, `replay-fidelity`, `replay-durability`, `verdict-return-value`, `verdict-evidence`, `verdict-discard`, `verdict-termination`, `verdict-time`, `report-message`, `report-failure-kept`, `report-replay`, `report-counterexample`, `report-survives`, `report-function-names`, ... |
+| `class` | the contract the bug breaks, shared by its siblings: `generator-domain`, `generator-spread`, `shrink-support`, `shrink-progress`, `shrink-termination`, `replay-isolation`, `replay-fidelity`, `replay-durability`, `verdict-return-value`, `verdict-evidence`, `verdict-discard`, `verdict-termination`, `verdict-time`, `report-message`, `report-failure-kept`, `report-replay`, `report-counterexample`, `report-survives`, `report-function-names`, `server-exposure`, ... |
 | `symptom` | `wrong-result`, `soundness-false-pass`, `false-failure`, `crash`, `non-termination`, `data-loss`, ... |
 | `issue` | the GitHub issue, if there is one |
 | `cause` | the root cause, in a sentence |
