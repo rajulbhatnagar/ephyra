@@ -210,6 +210,19 @@ All notable changes to `ephyra` are documented here. The format follows
   (Python 3.12 or later): per request, or with `EPHYRA_SHIM_COVERAGE=novelty`
   each line once per worker, near free but with no per-input counts or fault
   localization.
+- Java workers (features `worker` and `coverage-model`): `WorkerSpec::java(Java)`
+  runs a JVM under the user's JaCoCo agent (`output=none`, so no port is
+  opened) whose replies carry each request's execution data; ephyra parses the
+  JaCoCo exec format and maps probes to lines through a table that `MapGen`
+  builds once at spawn with JaCoCo's Analyzer (`coverage source: jacoco
+  (probes), no counts`); `MapGen` also checks the handler's signature and the
+  classpath, so a wrong setup fails the spawn. A class that ran but is not in the table
+  is noted; a request under another JaCoCo version, or with execution data
+  that does not parse, has its coverage missing. The JVM option variables
+  (HotSpot's, the launcher's, OpenJ9's and IBM's) reach the worker only when
+  `Env::set` sets them; stack traces are kept for every throw. `MapGen` runs
+  within `Java::table_timeout` (default 5 minutes), not the spec's timeouts. `ephyra worker-shim java` writes
+  `EphyraWorker.java` and `MapGen.java`.
 - `#[ephyra(max_depth = N)]` on a type with `#[derive(Arbitrary)]` bounds a
   recursive type (fields `Box<Self>`, `Vec<Self>` or `Option<Box<Self>>`): at
   depth `N` a variant with a `Box<Self>` field is not chosen, a `Vec<Self>`
