@@ -100,6 +100,8 @@
 //!   handled.
 
 mod failure;
+#[cfg(feature = "coverage-model")]
+mod java;
 mod leftover;
 mod node;
 #[allow(unsafe_code)]
@@ -141,6 +143,8 @@ use std::{
     },
 };
 
+#[cfg(feature = "coverage-model")]
+pub use java::Java;
 pub use {
     failure::{
         Exit,
@@ -278,6 +282,13 @@ pub struct WorkerSpec {
     llvm_binary: Option<PathBuf>,
     /// The worker is `node` running the relay (`WorkerSpec::node`).
     node: bool,
+    /// A JVM worker under the JaCoCo agent ([`WorkerSpec::java`]).
+    #[cfg(feature = "coverage-model")]
+    java: Option<Arc<Java>>,
+    /// The worker is a JVM: the JVM option variables are dropped from its environment
+    /// unless set explicitly.
+    #[cfg(feature = "coverage-model")]
+    jvm: bool,
 }
 
 impl WorkerSpec {
@@ -303,6 +314,10 @@ impl WorkerSpec {
             #[cfg(feature = "coverage")]
             llvm_binary: None,
             node: false,
+            #[cfg(feature = "coverage-model")]
+            java: None,
+            #[cfg(feature = "coverage-model")]
+            jvm: false,
         }
     }
 
@@ -524,6 +539,10 @@ pub struct Worker {
     /// The worker's own LLVM counters, when the spec asked for them.
     #[cfg(feature = "coverage")]
     llvm: Option<Arc<crate::coverage::llvm_child::LlvmChild>>,
+    /// A Java worker's probe -> line table, which turns its replies into the wire
+    /// format.
+    #[cfg(feature = "coverage-model")]
+    java: Option<Arc<crate::coverage::jacoco::ProbeTable>>,
     warnings: Vec<String>,
     leftovers: Vec<Leftover>,
     /// For a state directory given relative, the working directory at spawn: the
@@ -598,6 +617,19 @@ impl Worker {
                 stderr: Tail::default(),
             });
         }
+        // The two sources would both claim the run's coverage, and only one is read.
+        #[cfg(feature = "coverage")]
+        if spec.java.is_some() && spec.llvm_binary.is_some() {
+            return Err(WorkerFailure {
+                kind: FailureKind::Spawn(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a Java worker's coverage is JaCoCo's: it cannot also have llvm_coverage",
+                )),
+                request: 0,
+                served: 0,
+                stderr: Tail::default(),
+            });
+        }
         #[cfg(feature = "coverage")]
         let llvm = match spec.llvm_binary.as_mut() {
             Some(binary) => {
@@ -651,6 +683,15 @@ impl Worker {
                 left.members
             );
         }
+        // A Java worker's probe table is built first, once.
+        #[cfg(feature = "coverage-model")]
+        let java = match spec.java.clone() {
+            Some(java) => {
+                let cwd = spec.cwd.clone().unwrap_or_else(|| here.clone());
+                Some(java::prepare(&mut spec, &java, &cwd)?)
+            },
+            None => None,
+        };
         let mut worker = Worker {
             spec,
             live: None,
@@ -660,11 +701,17 @@ impl Worker {
             coverage: Arc::new(crate::coverage::wire::WireCoverage::new()),
             #[cfg(feature = "coverage")]
             llvm,
+            #[cfg(feature = "coverage-model")]
+            java,
             warnings: Vec::new(),
             leftovers,
             state_base,
             unrecorded: false,
         };
+        #[cfg(feature = "coverage-model")]
+        if let Some(table) = &worker.java {
+            worker.coverage.set_standing_notes(table.notes().to_vec());
+        }
         #[cfg(feature = "coverage-model")]
         worker.read_sources_below(&here);
         worker.live = Some(worker.start()?);
@@ -936,7 +983,7 @@ impl Worker {
                         match node::coverage(&mut live, ephyra, self.spec.timeout) {
                             Ok(node::Covered::Wire(_ephyra)) => {
                                 #[cfg(feature = "coverage-model")]
-                                self.coverage.reply(_ephyra.as_ref());
+                                self.take_coverage(id, _ephyra.as_ref());
                             },
                             Ok(node::Covered::Missing(_why)) => {
                                 #[cfg(feature = "coverage-model")]
@@ -987,6 +1034,24 @@ impl Worker {
             None => self.live = Some(live),
         }
         Ok((id, served, output))
+    }
+
+    /// Feed a reply's `ephyra` key to the coverage source: as it is, or, for a Java
+    /// worker, its probes as lines.
+    #[cfg(feature = "coverage-model")]
+    fn take_coverage(&self, id: u64, ephyra: Option<&Value>) {
+        let Some(table) = &self.java else {
+            self.coverage.reply(ephyra);
+            return;
+        };
+        let translated = table.translate(ephyra);
+        for (class, name) in &translated.unknown {
+            self.coverage.note_once(*class, || crate::coverage::jacoco::unknown_note(*class, name));
+        }
+        self.coverage.reply(Some(&translated.ephyra));
+        if let Some(why) = translated.missing {
+            self.coverage.failed(&format!("request {id}: {why}"));
+        }
     }
 
     /// Note something a worker did that is not blamed on an input.
@@ -1077,11 +1142,14 @@ impl Worker {
             },
             _ => spec.program.clone(),
         };
+        let env = spec.env.resolve(std::env::vars_os());
+        #[cfg(feature = "coverage-model")]
+        let env = if spec.jvm { java::jvm_env(env, &spec.env) } else { env };
         let mut command = Command::new(&program);
         command
             .args(&spec.args)
             .env_clear()
-            .envs(spec.env.resolve(std::env::vars_os()))
+            .envs(env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1105,6 +1173,10 @@ impl Worker {
         }
         #[cfg(feature = "coverage-model")]
         self.coverage.process_started();
+        #[cfg(feature = "coverage-model")]
+        if let Some(table) = &self.java {
+            self.coverage.announce(table.announce());
+        }
         let pid = child.id();
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())

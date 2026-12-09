@@ -133,6 +133,8 @@
 pub(crate) mod counters;
 pub(crate) mod grid;
 pub(crate) mod in_process;
+#[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+pub(crate) mod jacoco;
 #[cfg(all(feature = "coverage", feature = "worker", target_os = "linux"))]
 pub(crate) mod llvm_child;
 pub(crate) mod locate;

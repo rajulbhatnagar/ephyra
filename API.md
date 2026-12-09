@@ -348,6 +348,9 @@ runs on a failure with coverage on and adds `suspects` to the report
 
 ## Worker processes (feature `worker`, Linux)
 
+One page per language, from build to traps: [docs/recipes/](docs/recipes) (C/C++
+linked in, an LLVM-instrumented child, Python, Node, Java).
+
 `ephyra::worker` drives a program in another language as a long-lived worker
 that reads one JSON request per line on stdin and writes one reply per line
 on stdout: `{"id":1,"seed":...,"deadline_ms":...,"input":...}` in,
@@ -399,6 +402,23 @@ taken over the DevTools protocol through the worker's stdio: no port is opened. 
 working directory; what runs outside a request (a module body at load, a timer between
 requests) is no input's. The worker refuses to start when the inspector listens on a port.
 
+A JVM under the JaCoCo agent (jars supplied by the user): `ephyra worker-shim java` writes
+`EphyraWorker.java` and `MapGen.java`; compile them onto the classpath (`MapGen` with JaCoCo
+core and ASM), and spawn
+
+```rust,ignore
+let java = Java::new("com.example.Harness", "jacoco/jacocoagent.jar", "com.example.*")
+    .classpath(["target/classes", "glue"]).tools([/* org.jacoco.core and asm jars */]).sources(["src/main/java"]);
+let mut worker = Worker::spawn(WorkerSpec::java(java))?; // Harness: public static String handle(String json)
+```
+
+`MapGen` checks the handler and builds the probe -> line table once at spawn
+(`Java::table_timeout`, default 5 minutes); each reply carries the agent's execution data,
+which ephyra parses (`coverage source: jacoco (probes), no counts`). The agent runs with
+`output=none`, so what ephyra starts opens no port; `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS`,
+`_JAVA_OPTIONS`, `OPENJ9_JAVA_OPTIONS` and `IBM_JAVA_OPTIONS` reach the JVM only when
+`Env::set` sets them (`Java::jvm_args` are the caller's, unchecked).
+
 ## The `ephyra` command
 
 `cargo install ephyra-cli`.
@@ -410,6 +430,7 @@ requests) is no input's. The worker refuses to start when the inspector listens 
 | `ephyra test` | Runs the suite with artifacts in `.ephyra/` |
 | `ephyra visualize` | A local page for exploring and rerunning runs |
 | `ephyra worker-shim python [--out DIR] [--force]` | Writes `ephyra_worker.py`, the Python worker with line coverage |
+| `ephyra worker-shim java [--out DIR] [--force]` | Writes `EphyraWorker.java` and `MapGen.java`, the JVM worker under JaCoCo |
 
 The CLI instruments builds by default; pass `--no-instrument`, or set
 `LLVM_PROFILE_FILE`, if that gets in the way.
@@ -418,9 +439,10 @@ The CLI instruments builds by default; pass `--no-instrument`, or set
 
 - `gens::vec_of`, `gens::vec_of_len`, `gens::tuple_vec`, `gens::bool_`.
 - Integer generators for `i128` or `u128`.
-- A per-test timeout, or process isolation.
+- A per-test timeout for an in-process property (a worker call has one:
+  `WorkerSpec::timeout`).
 - A public `Report::new`.
-- A driver for servers (a program that listens on a port, or daemonises), or
-  for subprocesses on macOS and Windows: `ephyra::worker` (below) drives a
-  worker process on Linux.
+- A server mode for the worker driver: `ephyra::worker` drives a program that
+  reads requests on stdin, not one that listens on a port or daemonises.
+- `ephyra::worker` on macOS or Windows, and so a Windows process-tree kill.
 - Automatic seeding from files: read them and `pool.invest(...)` them.
