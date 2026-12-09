@@ -75,6 +75,7 @@ touched and uncommitted changes are tested as they are. It builds in
 | [`unbracketed-coverage-credited-to-a-case`](unbracketed-coverage-credited-to-a-case) | | report-coverage-source | (injected, never shipped) | never shipped |
 | [`profraw-v11-rejected`](profraw-v11-rejected) | | report-coverage-source | (injected, never shipped) | never shipped |
 | [`visualize-accepts-any-host`](visualize-accepts-any-host) | | server-exposure | Rajul Bhatnagar | Rajul Bhatnagar |
+| [`range-spans-mark-whole-lines`](range-spans-mark-whole-lines) | | report-coverage-source | (injected, never shipped; the RFC's s4b spike) | never shipped |
 
 These properties catch the injected bugs.
 
@@ -97,6 +98,7 @@ These properties catch the injected bugs.
 - [`what_a_coverage_report_says_is_true`](../crates/ephyra/tests/report_contract.rs) (module `source`) catches `unbracketed-coverage-credited-to-a-case`: for a generated coverage source, what the report, the targets and the grid say about each input's coverage is what that input ran, and coverage from calls the runner did not bracket is the run's, never an input's. The bug was introduced only to test the property and never shipped.
 - [`headers_are_read_or_refused`](../crates/ephyra/src/coverage/profraw.rs) catches `profraw-v11-rejected`: over generated raw profiles of versions 10 and 11, of other versions and corrupt ones, the reader never panics, refuses every version not in its table, reads every intact profile of one that is back to its records, and every function's counters lie inside the counter section. The bug (a version table without 11, as in the PostgreSQL case study's parser) was injected only to test the property and never shipped.
 - [`visualize_answers_only_requests_addressed_to_itself`](../crates/ephyra-cli/tests/serve_contract.rs) catches `visualize-accepts-any-host`: over generated `Host` and `Origin` values (loopback names in other cases, trailing dots, unbracketed IPv6, look-alike names, neighbouring ports, the bound port with a suffix, no port, `null`, two headers), `ephyra visualize` serves a request on any route (but `/api/events`, which streams) only when its one `Host` names it with the bound port, and changes state only for a POST whose `Origin` is `http://` and that `Host`, or that has none.
+- [`lines_read_the_innermost_range_at_their_first_character`](../crates/ephyra/src/coverage/v8.rs) catches `range-spans-mark-whole-lines`: over generated JavaScript-like source (non-ASCII and astral characters, odd blanks and line terminators, comments) and generated V8 range trees, each line's count and function are what a slow reference reads at its first non-blank character, in UTF-16 offsets. The s4b spike made the bug first; here it was introduced only to test the property and never shipped.
 
 ## An entry
 

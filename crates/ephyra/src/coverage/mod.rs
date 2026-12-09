@@ -148,6 +148,8 @@ pub(crate) mod profraw;
 pub mod source;
 pub(crate) mod targets;
 pub(crate) mod tracker;
+#[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+pub(crate) mod v8;
 pub mod wire;
 
 pub(crate) use {
