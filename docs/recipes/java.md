@@ -68,8 +68,9 @@ javac -cp jacoco/org.jacoco.core-0.8.12.jar:jacoco/asm-9.7.jar:jacoco/asm-common
 ```
 
 - A throwable from `handle` becomes the output `{"exception": "<class>", "message":
-  "<text>"}`, and the innermost frame of its root cause in a covered class is where the
-  input failed, for fault localization.
+  "<text>"}` of its root cause (the innermost cause, at most 16 deep), and the innermost
+  frame of that cause in a covered class is where the input failed, for fault
+  localization.
 - What the handler prints goes to stderr.
 - The handler's class is loaded uninitialized: its static initializer runs in the first
   request, and if it fails, that is every request's exception.
@@ -151,8 +152,9 @@ ephyra: FAILED, property panicked: assertion `left == right` failed
 - **No port.** The agent runs with `output=none`. `JAVA_TOOL_OPTIONS`,
   `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`, `OPENJ9_JAVA_OPTIONS` and `IBM_JAVA_OPTIONS` reach
   the JVM only when `Env::set` sets them, since they could load a debugger agent that
-  listens. `Java::jvm_args` are yours and are not checked: never put
-  `-agentlib:jdwp` there.
+  listens. `Java::jvm_args` are yours and are not checked, and reach
+  `MapGen` too: never put `-agentlib:jdwp` there (a debugger would attach to `MapGen`
+  first, and with `suspend=y` hold the spawn until `table_timeout`).
 - **The class bytes must match.** A class is known by the CRC64 of its class file:
   `MapGen` must read the same class files the agent instruments (the classpath's), and
   run with the agent's JaCoCo version. A request under another version is missing.
