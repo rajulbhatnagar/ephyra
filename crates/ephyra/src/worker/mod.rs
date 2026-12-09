@@ -103,6 +103,7 @@ mod failure;
 #[cfg(feature = "coverage-model")]
 mod java;
 mod leftover;
+mod node;
 #[allow(unsafe_code)]
 mod sys;
 
@@ -279,6 +280,8 @@ pub struct WorkerSpec {
     source_roots: Vec<PathBuf>,
     #[cfg(feature = "coverage")]
     llvm_binary: Option<PathBuf>,
+    /// The worker is `node` running the relay (`WorkerSpec::node`).
+    node: bool,
     /// A JVM worker under the JaCoCo agent ([`WorkerSpec::java`]).
     #[cfg(feature = "coverage-model")]
     java: Option<Arc<Java>>,
@@ -310,11 +313,55 @@ impl WorkerSpec {
             source_roots: Vec::new(),
             #[cfg(feature = "coverage")]
             llvm_binary: None,
+            node: false,
             #[cfg(feature = "coverage-model")]
             java: None,
             #[cfg(feature = "coverage-model")]
             jvm: false,
         }
+    }
+
+    /// A Node.js worker: `node`, from `PATH`, imports `module` (a CommonJS or ES module,
+    /// a path relative to the worker's working directory) and calls the function it
+    /// exports (`module.exports`, `export default`, or a `handle` method of either)
+    /// with each input, and the request (`id`, `seed`, `deadline_ms`) as its second
+    /// argument; what it returns, or resolves to, is the output. A thrown exception
+    /// becomes the output `{"exception": name, "message": text}`, and so does an output
+    /// JSON cannot carry (a `BigInt`, NaN, a function, a cycle). Lone UTF-16
+    /// surrogates in it read as U+FFFD. What the module writes to stdout goes to
+    /// stderr. [`args`](Self::args) reach the module in `process.argv`, from index 2.
+    ///
+    /// With the `coverage-model` feature, [`Worker::coverage_source`] reports the
+    /// lines each request ran, with block counts (`coverage source: node (block
+    /// counts)`): V8's precise coverage, taken before and after every request over the
+    /// DevTools protocol through the worker's own stdin and stdout, so no port is
+    /// opened; V8's ranges are mapped to lines here, a line taking the count of the
+    /// innermost range around its first character (after any closing brackets).
+    /// Covered: scripts with a `file:` URL outside `node_modules`, the functions in
+    /// them, named by their file's path below the worker's working directory
+    /// (`lib::parse::classify`); a closure's lines count as the function's around it,
+    /// and what runs outside a request (a module's body at load, a timer firing
+    /// between requests) is no input's: the relay takes coverage in the same turn as it
+    /// calls the function and as it returns. What runs while an `async` function
+    /// awaits counts as its input's. Work an input leaves running that holds up the
+    /// next request's coverage costs that worker, not the next input (once it holds up
+    /// the request itself, it is that request's). Coverage costs about a millisecond a
+    /// request.
+    ///
+    /// Options for `node` itself go in `NODE_OPTIONS` ([`Env::set`]); the default
+    /// [`Env::clear`] passes none from this process. The worker refuses to start when
+    /// the inspector listens on a port (`--inspect`). A Node worker takes no
+    /// `llvm_coverage` (feature `coverage`): [`Worker::spawn`] refuses the two together.
+    pub fn node(module: impl Into<PathBuf>) -> Self {
+        let module = module.into();
+        let mut spec = WorkerSpec::new("node").args([
+            OsStr::new("-e"),
+            OsStr::new(node::RELAY),
+            OsStr::new("--"),
+            module.as_os_str(),
+        ]);
+        spec.node = true;
+        spec
     }
 
     /// Append arguments.
@@ -556,6 +603,20 @@ impl Worker {
             spec.state_dir.as_deref().filter(|d| d.is_relative()).map(|_| here.clone());
         spec.cwd = Some(spec.cwd.map_or_else(|| here.clone(), |dir| here.join(dir)));
         spec.state_dir = spec.state_dir.map(|dir| here.join(dir));
+        // A Node worker's coverage is V8's: LLVM's counters would read the relay's work
+        // as the inputs'.
+        #[cfg(feature = "coverage")]
+        if spec.node && spec.llvm_binary.is_some() {
+            return Err(WorkerFailure {
+                kind: FailureKind::Spawn(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a Node worker (WorkerSpec::node) takes no llvm_coverage: its coverage is V8's",
+                )),
+                request: 0,
+                served: 0,
+                stderr: Tail::default(),
+            });
+        }
         // The two sources would both claim the run's coverage, and only one is read.
         #[cfg(feature = "coverage")]
         if spec.java.is_some() && spec.llvm_binary.is_some() {
@@ -661,7 +722,8 @@ impl Worker {
     /// source for [`Config::coverage_source`](crate::Config::coverage_source). Take it
     /// before the property's closure moves the worker. The format is the generic wire
     /// format of [`coverage::wire`](crate::coverage::wire); `ephyra worker-shim python`
-    /// writes out a Python worker that speaks it.
+    /// writes out a Python worker that speaks it. A [Node worker](WorkerSpec::node)'s
+    /// coverage is V8's, which the driver takes itself after each reply.
     ///
     /// With `WorkerSpec::llvm_coverage` (feature `coverage`), the source reads the worker's own LLVM
     /// counters instead, and the `ephyra` key of its replies is ignored.
@@ -900,16 +962,45 @@ impl Worker {
             live.teardown();
             WorkerFailure { kind, request: id, served, stderr: live.tail.tail() }
         };
-        let output = match live.transact(&line, limit, self.spec.max_message) {
+        // What made the worker unusable after it replied: it is replaced, not blamed.
+        let mut broken = None;
+        let prepared = node::prepare(&mut live, &self.spec, limit);
+        // A failure before the request was written (a Node worker's coverage, taken first)
+        // is not the request's own: a worker that had answered before is retried fresh.
+        let unsent = prepared.is_err();
+        let transacted = prepared
+            .and_then(|()| live.transact(&line, limit, self.spec.max_message))
+            // What a Node worker writes may hold lone surrogates, which serde rejects.
+            .map(|reply| if self.spec.node { node::well_formed(reply) } else { reply });
+        let output = match transacted {
             Ok(reply) => {
                 match parse_reply(&reply, id) {
-                    Ok((output, _ephyra)) => {
+                    Ok((output, ephyra)) => {
                         #[cfg(feature = "coverage")]
                         if let Some(llvm) = &self.llvm {
                             llvm.replied();
                         }
-                        #[cfg(feature = "coverage-model")]
-                        self.take_coverage(id, _ephyra.as_ref());
+                        match node::coverage(&mut live, ephyra, self.spec.timeout) {
+                            Ok(node::Covered::Wire(_ephyra)) => {
+                                #[cfg(feature = "coverage-model")]
+                                self.take_coverage(id, _ephyra.as_ref());
+                            },
+                            Ok(node::Covered::Missing(_why)) => {
+                                #[cfg(feature = "coverage-model")]
+                                {
+                                    self.coverage.reply(None);
+                                    self.coverage.failed(&format!("request {id}: {_why}"));
+                                }
+                            },
+                            Err(what) => {
+                                #[cfg(feature = "coverage-model")]
+                                {
+                                    self.coverage.reply(None);
+                                    self.coverage.failed(&format!("request {id}: worker {what}"));
+                                }
+                                broken = Some(what);
+                            },
+                        }
                         output
                     },
                     Err((detail, ours)) => {
@@ -925,14 +1016,23 @@ impl Worker {
                         _ => {},
                     }
                 });
-                let early =
-                    matches!(kind, FailureKind::Crashed { .. } | FailureKind::Protocol { .. });
+                let early = unsent
+                    || matches!(kind, FailureKind::Crashed { .. } | FailureKind::Protocol { .. });
                 return Err((failed(&mut live, kind), early));
             },
         };
         live.served += 1;
         self.count(|stats| stats.answered += 1);
-        self.live = Some(live);
+        match broken {
+            Some(what) => {
+                live.teardown();
+                self.warn(format!(
+                    "worker {what} after answering request {id}, before its coverage was taken; \
+                     that request's coverage is missing, and a fresh worker takes the next one"
+                ));
+            },
+            None => self.live = Some(live),
+        }
         Ok((id, served, output))
     }
 
@@ -1093,6 +1193,7 @@ impl Worker {
             tail: Ring::new(spec.stderr_tail),
             served: 0,
             record: None,
+            node: node::Session::default(),
         };
         let pipes = [
             live.stdin.as_ref().map(AsRawFd::as_raw_fd),
@@ -1330,6 +1431,8 @@ struct Live {
     served: u64,
     /// The worker's record, and its start time.
     record: Option<(PathBuf, u64)>,
+    /// A Node worker's state.
+    node: node::Session,
 }
 
 /// What reading a pipe without blocking found.

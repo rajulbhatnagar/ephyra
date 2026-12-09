@@ -210,6 +210,20 @@ All notable changes to `ephyra` are documented here. The format follows
   (Python 3.12 or later): per request, or with `EPHYRA_SHIM_COVERAGE=novelty`
   each line once per worker, near free but with no per-input counts or fault
   localization.
+- Node workers (feature `worker`): `WorkerSpec::node("harness.js")` runs a
+  CommonJS or ES module's exported function under `node` for each input, through
+  a small relay that `node -e` runs (exceptions become outputs, stdout writes go
+  to stderr). With `coverage-model`, `Worker::coverage_source()` gives each
+  request's lines with block counts (`coverage source: node (block counts)`):
+  V8's precise coverage over the DevTools protocol, relayed through the worker's
+  own stdin and stdout to an in-process inspector session, so no port is
+  opened; the driver maps V8's UTF-16 ranges to lines itself, a line taking the
+  count of the innermost range around its first character (after any closing
+  brackets). Scripts
+  outside `node_modules` with a `file:` URL are covered, named by their path
+  below the worker's working directory; what runs outside a request (a module's
+  body at load, a timer between requests) is no input's. The relay refuses to
+  start when the inspector listens on a port (`--inspect`).
 - Java workers (features `worker` and `coverage-model`): `WorkerSpec::java(Java)`
   runs a JVM under the user's JaCoCo agent (`output=none`, so no port is
   opened) whose replies carry each request's execution data; ephyra parses the
