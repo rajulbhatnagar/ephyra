@@ -152,9 +152,9 @@ ephyra: FAILED, property panicked: assertion `left == right` failed
 - **No port.** The agent runs with `output=none`. `JAVA_TOOL_OPTIONS`,
   `JDK_JAVA_OPTIONS`, `_JAVA_OPTIONS`, `OPENJ9_JAVA_OPTIONS` and `IBM_JAVA_OPTIONS` reach
   the JVM only when `Env::set` sets them, since they could load a debugger agent that
-  listens. `Java::jvm_args` are yours and are not checked, and reach
-  `MapGen` too: never put `-agentlib:jdwp` there (a debugger would attach to `MapGen`
-  first, and with `suspend=y` hold the spawn until `table_timeout`).
+  listens. `Java::jvm_args` are yours and are not checked, and reach `MapGen` too: never
+  put `-agentlib:jdwp` there (a debugger would attach to `MapGen` first, and with
+  `suspend=y` hold the spawn until `table_timeout`).
 - **The class bytes must match.** A class is known by the CRC64 of its class file:
   `MapGen` must read the same class files the agent instruments (the classpath's), and
   run with the agent's JaCoCo version. A request under another version is missing.

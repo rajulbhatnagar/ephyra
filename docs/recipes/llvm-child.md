@@ -96,7 +96,8 @@ fn rle_round_trips() {
 
 - `llvm_coverage(binary)` names the instrumented program: the worker itself, or what it
   `exec`s (the process must keep its pid). Its coverage mapping and names are read from
-  it.
+  it. `Worker::spawn` refuses it together with `WorkerSpec::node` or `WorkerSpec::java`,
+  whose coverage is V8's or JaCoCo's.
 - `config.coverage.filter` selects the functions to track (a crate or module path for
   Rust, a namespace for C++); only their counters are read for each input.
 - Run it: `cargo test --test rle`.
