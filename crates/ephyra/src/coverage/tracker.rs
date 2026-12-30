@@ -9,7 +9,6 @@ use std::{
     collections::BTreeSet,
     fmt,
     ops::Range,
-    path::Path,
 };
 
 use crate::report::{
@@ -17,12 +16,10 @@ use crate::report::{
     joined,
 };
 
-use super::counters::{
+use super::model::{
     Delta,
     Function,
-    Functions,
-    Snapshot,
-    snapshot_range,
+    Model,
 };
 
 /// AFL-style hit-count classes: a counter that went from "hit 3 times" to
@@ -45,10 +42,11 @@ fn bucket(count: u64) -> u8 {
 pub(crate) struct Tracker {
     /// Counter range covering the selected functions.
     window: Range<usize>,
-    /// Indices into [`Functions::all`] of the selected functions.
+    /// Indices into [`Model::functions`] of the selected functions.
     selected: Vec<usize>,
-    /// The selected functions without code in the binary.
-    absent: Vec<Function>,
+    /// The selected functions without code in the binary, as indices of the
+    /// model (see [`Model::function`]).
+    absent: Vec<usize>,
     /// Highest hit-count bucket seen per counter in the window.
     virgin: Vec<u8>,
     /// How many inputs touched each counter in the window.
@@ -84,34 +82,40 @@ impl Tracker {
     /// Track the functions whose demangled names start with `filter`
     /// (`crate`, `crate::module` or `crate::Type`; see [`normalize_filter`]),
     /// or every function except ephyra's own when `filter` is empty, plus
-    /// `extra` (indices into [`Functions::all`]) and `extra_absent` (without
-    /// code in the binary), for coverage targets. `None` when the binary is
-    /// uninstrumented or nothing is selected.
-    pub fn new(filter: &str, extra: &[usize], extra_absent: &[Function]) -> Option<Tracker> {
+    /// `extra` (indices into [`Model::functions`]) and `extra_absent`
+    /// (functions of `model` without code in the binary, see
+    /// [`Model::function`]), for coverage targets, among the functions of
+    /// `model`. `None` when nothing is selected.
+    pub fn new(
+        model: &Model,
+        filter: &str,
+        extra: &[usize],
+        extra_absent: &[usize],
+    ) -> Option<Tracker> {
         let filter = normalize_filter(filter);
-        let functions = Functions::get();
+        let functions = model.functions();
         let wanted = |f: &Function| {
             if filter.is_empty() { !is_own(&f.name) } else { matches(&f.name, &filter) }
         };
         let mut selected: Vec<usize> =
-            functions.all().iter().enumerate().filter(|(_, f)| wanted(f)).map(|(i, _)| i).collect();
-        let mut absent: Vec<Function> =
-            functions.absent_in(&filter).iter().filter(|f| wanted(f)).cloned().collect();
+            functions.iter().enumerate().filter(|(_, f)| wanted(f)).map(|(i, _)| i).collect();
+        let mut absent: Vec<usize> =
+            model.absent_in(&filter).into_iter().filter(|&i| wanted(model.function(i))).collect();
         let matched = selected.len() + absent.len();
-        selected.extend(extra.iter().copied().filter(|i| *i < functions.all().len()));
+        selected.extend(extra.iter().copied().filter(|i| *i < functions.len()));
         selected.sort_unstable();
         selected.dedup();
         // Targets select distinct functions from the same crate.
-        absent.extend(extra_absent.iter().filter(|f| !wanted(f)).cloned());
+        absent.extend(extra_absent.iter().copied().filter(|&i| !wanted(model.function(i))));
         if selected.is_empty() && absent.is_empty() {
             return None;
         }
-        let lo = selected.iter().map(|&i| functions.all()[i].counters.start).min().unwrap_or(0);
-        let hi = selected.iter().map(|&i| functions.all()[i].counters.end).max().unwrap_or(0);
+        let lo = selected.iter().map(|&i| functions[i].counters.start).min().unwrap_or(0);
+        let hi = selected.iter().map(|&i| functions[i].counters.end).max().unwrap_or(0);
         let width = hi - lo;
         let mut selected_mask = vec![false; width];
         for &i in &selected {
-            for c in functions.all()[i].counters.clone() {
+            for c in functions[i].counters.clone() {
                 selected_mask[c - lo] = true;
             }
         }
@@ -132,14 +136,15 @@ impl Tracker {
         })
     }
 
-    /// Indices into [`Functions::all`] of the selected functions with code in
-    /// the binary.
+    /// Indices into [`Model::functions`] of the selected functions with code
+    /// in the binary.
     pub fn selected(&self) -> &[usize] {
         &self.selected
     }
 
-    /// The selected functions without code in the binary.
-    pub fn absent(&self) -> &[Function] {
+    /// The selected functions without code in the binary, as indices of the
+    /// model (see [`Model::function`]).
+    pub fn absent(&self) -> &[usize] {
         &self.absent
     }
 
@@ -160,15 +165,14 @@ impl Tracker {
         self.inputs
     }
 
-    /// Snapshot the window before running an input.
-    pub fn begin(&self) -> Option<Snapshot> {
-        snapshot_range(&self.window)
+    /// The counter range covering the selected functions: the counters an
+    /// input's delta needs to be read over.
+    pub fn window(&self) -> &Range<usize> {
+        &self.window
     }
 
-    /// Record what the input did since `before`.
-    pub fn end(&mut self, before: &Snapshot) -> Observation {
-        let after = snapshot_range(&self.window).unwrap_or_else(|| before.clone());
-        let delta = before.delta(&after);
+    /// Record what an input did: `delta`, read over [`window`](Tracker::window).
+    pub fn observe(&mut self, delta: Delta) -> Observation {
         let mut novelty = 0u32;
         let mut grew = false;
         for &(index, count) in delta.hits() {
@@ -202,11 +206,12 @@ impl Tracker {
         Observation { delta, novelty }
     }
 
-    /// Summary for the report.
-    pub fn summary(&self) -> Summary {
-        let all = Functions::get().all();
+    /// Summary for the report; `model` is the one the tracker was made from.
+    pub fn summary(&self, model: &Model) -> Summary {
+        let all = model.functions();
         let mut reached = BTreeSet::new();
-        let mut unreached: BTreeSet<String> = self.absent.iter().map(|f| f.name.clone()).collect();
+        let mut unreached: BTreeSet<String> =
+            self.absent.iter().map(|&i| model.function(i).name.clone()).collect();
         let mut partial = Vec::new();
         let (mut counters_hit, mut counters_total) = (0, 0);
         for &i in &self.selected {
@@ -390,15 +395,6 @@ pub(crate) fn filter_warning(filter: &str, matched: usize, own_crate: bool) -> O
     ))
 }
 
-/// Write a profraw image of the process's counters to `<dir>/<name>.profraw`
-/// for `llvm-cov`. The image covers everything that ran in the process so
-/// far, not only this property.
-pub(crate) fn write_profraw(dir: &Path, name: &str) -> std::io::Result<std::path::PathBuf> {
-    let image = super::counters::profraw_image()
-        .ok_or_else(|| std::io::Error::other("coverage unavailable"))?;
-    crate::write_named(dir, name, "profraw", &image)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,13 +493,14 @@ mod tests {
 
     /// Under instrumentation the normalized spellings select this very
     /// module's functions, methods included.
-    #[cfg(ephyra_instrumented)]
+    #[cfg(all(ephyra_instrumented, feature = "coverage"))]
     #[test]
     fn normalized_filters_select_instrumented_functions() {
+        let model = crate::coverage::in_process::model().expect("the in-process model");
         let names = |filter: &str| -> Vec<String> {
-            let tracker = Tracker::new(filter, &[], &[]).expect("functions in this module");
+            let tracker = Tracker::new(&model, filter, &[], &[]).expect("functions in this module");
             assert_eq!(tracker.matched(), tracker.selected().len() + tracker.absent().len());
-            let all = Functions::get().all();
+            let all = model.functions();
             tracker.selected().iter().map(|&i| all[i].name.clone()).collect()
         };
         let plain = names("ephyra::coverage::tracker::Tracker");
@@ -515,14 +512,15 @@ mod tests {
         assert!(!method.is_empty(), "{method:?}");
         assert!(method.iter().all(|n| n.contains("Tracker>::summary")), "{method:?}");
         assert!(
-            Tracker::new("ephyra::coverage::tracker", &[], &[]).unwrap().matched() > plain.len()
+            Tracker::new(&model, "ephyra::coverage::tracker", &[], &[]).unwrap().matched()
+                > plain.len()
         );
-        assert!(Tracker::new("ephyra_no_such_crate", &[], &[]).is_none());
+        assert!(Tracker::new(&model, "ephyra_no_such_crate", &[], &[]).is_none());
     }
 
     /// Nothing calls these, so no code is generated for them, except for
     /// `Meters::from(1u8)`.
-    #[cfg(ephyra_instrumented)]
+    #[cfg(all(ephyra_instrumented, feature = "coverage"))]
     #[allow(dead_code)]
     mod uncalled {
         pub fn plain(x: u32) -> u32 {
@@ -553,16 +551,18 @@ mod tests {
         from!(u8 u16 u32);
     }
 
-    #[cfg(ephyra_instrumented)]
+    #[cfg(all(ephyra_instrumented, feature = "coverage"))]
     #[test]
     fn functions_without_code_are_counted_as_unreached() {
+        use crate::coverage::in_process;
+        let model = in_process::model().expect("the in-process model");
         let path = "ephyra::coverage::tracker::tests::uncalled";
-        let mut tracker = Tracker::new(path, &[], &[]).expect("functions in the mapping");
+        let mut tracker = Tracker::new(&model, path, &[], &[]).expect("functions in the mapping");
         assert_eq!((tracker.selected().len(), tracker.matched()), (1, 7));
-        let before = tracker.begin().unwrap();
+        let before = in_process::begin(tracker.window()).unwrap();
         std::hint::black_box(uncalled::Meters::from(1u8).0);
-        assert_eq!(tracker.end(&before).novelty, 1);
-        let summary = tracker.summary();
+        assert_eq!(tracker.observe(in_process::end(before, tracker.window())).novelty, 1);
+        let summary = tracker.summary(&model);
         assert_eq!((summary.functions_reached, summary.functions_total), (1, 7));
         assert_eq!((summary.counters_hit, summary.counters_total), (1, 1));
         let meters = |t: &str| format!("<{path}::Meters as core::convert::From<{t}>>::from");
@@ -572,21 +572,24 @@ mod tests {
         unreached.extend(names.map(|name| format!("{path}::{name}")));
         assert_eq!(summary.unreached, unreached);
         for name in &summary.unreached {
-            let filtered = Tracker::new(name, &[], &[]).expect(name);
-            assert!(filtered.summary().unreached.contains(name), "{name}");
+            let filtered = Tracker::new(&model, name, &[], &[]).expect(name);
+            assert!(filtered.summary(&model).unreached.contains(name), "{name}");
         }
     }
 
+    #[cfg(feature = "coverage")]
     #[test]
     fn tracker_matches_the_build() {
-        match Tracker::new("", &[], &[]) {
-            None => assert!(!super::super::available()),
+        use crate::coverage::in_process;
+        let model = in_process::model().unwrap_or_default();
+        match Tracker::new(&model, "", &[], &[]) {
+            None => assert!(!in_process::available()),
             Some(mut tracker) => {
-                let before = tracker.begin().unwrap();
-                let observation = tracker.end(&before);
+                let before = in_process::begin(tracker.window()).unwrap();
+                let observation = tracker.observe(in_process::end(before, tracker.window()));
                 assert_eq!(tracker.inputs, 1);
                 let _ = observation;
-                let summary = tracker.summary();
+                let summary = tracker.summary(&model);
                 assert_eq!(summary.functions_total, tracker.selected.len() + tracker.absent.len());
             },
         }

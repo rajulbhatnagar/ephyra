@@ -1,11 +1,12 @@
 diff --git a/crates/ephyra/src/coverage/tracker.rs b/crates/ephyra/src/coverage/tracker.rs
 --- a/crates/ephyra/src/coverage/tracker.rs
 +++ b/crates/ephyra/src/coverage/tracker.rs
-@@ -206,7 +206,7 @@
-     pub fn summary(&self) -> Summary {
-         let all = Functions::get().all();
+@@ -210,8 +210,7 @@
+     pub fn summary(&self, model: &Model) -> Summary {
+         let all = model.functions();
          let mut reached = BTreeSet::new();
--        let mut unreached: BTreeSet<String> = self.absent.iter().map(|f| f.name.clone()).collect();
+-        let mut unreached: BTreeSet<String> =
+-            self.absent.iter().map(|&i| model.function(i).name.clone()).collect();
 +        let mut unreached = BTreeSet::new();
          let mut partial = Vec::new();
          let (mut counters_hit, mut counters_total) = (0, 0);

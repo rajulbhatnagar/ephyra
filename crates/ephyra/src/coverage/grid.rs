@@ -9,12 +9,10 @@
 use std::collections::BTreeMap;
 
 use super::{
-    counters::{
+    model::{
         Delta,
-        Function,
-        Functions,
+        Model,
     },
-    mapping::Mapping,
     targets::TargetOutcome,
 };
 
@@ -30,9 +28,8 @@ pub(crate) struct Facts<'a> {
 
 /// Per-line accumulation over a run for the tracked functions, which
 /// [`observe`](Grid::observe) and [`render`](Grid::render) take as indices
-/// into [`Functions::all`].
+/// into [`Model::functions`], with the model the grid was made for.
 pub(crate) struct Grid {
-    mapping: &'static Mapping,
     /// The property's own functions, for the page to point at one.
     property_fns: Vec<usize>,
     /// Inputs that entered each selected function.
@@ -42,10 +39,10 @@ pub(crate) struct Grid {
 }
 
 impl Grid {
-    /// Start accumulating; `None` without a mapping.
-    pub fn new(property_fns: &[usize]) -> Option<Grid> {
+    /// Start accumulating; `None` when `model` has no source map.
+    pub fn new(model: &Model, property_fns: &[usize]) -> Option<Grid> {
+        model.map()?;
         Some(Grid {
-            mapping: Mapping::get()?,
             property_fns: property_fns.to_vec(),
             entered: BTreeMap::new(),
             lines: BTreeMap::new(),
@@ -53,14 +50,14 @@ impl Grid {
     }
 
     /// Fold one input's counter delta in.
-    pub fn observe(&mut self, delta: &Delta, selected: &[usize]) {
-        let all = Functions::get().all();
+    pub fn observe(&mut self, model: &Model, delta: &Delta, selected: &[usize]) {
+        let all = model.functions();
         let mut values = Vec::new();
         for &fi in selected {
             if !delta.fill(&all[fi].counters, &mut values) {
                 continue;
             }
-            let Some(mapped) = self.mapping.function(all[fi].name_ref, all[fi].func_hash) else {
+            let Some(mapped) = model.mapped(fi) else {
                 continue;
             };
             *self.entered.entry(fi).or_default() += 1;
@@ -75,17 +72,20 @@ impl Grid {
     }
 
     /// Render the page. `absent` are the tracked functions without code in the
-    /// binary, `samples` are `(debug, origin, size)`.
+    /// binary, as indices of `model` (see [`Model::function`]); `samples` are
+    /// `(debug, origin, size)`.
     pub fn render(
         &self,
+        model: &Model,
         selected: &[usize],
-        absent: &[Function],
+        absent: &[usize],
         facts: &Facts<'_>,
         targets: &[TargetOutcome],
         samples: &[(String, String, usize)],
     ) -> String {
         use serde_json::json;
-        let all = Functions::get().all();
+        let all = model.functions();
+        let map_files = model.map().map_or(&[][..], |m| m.files());
         let property_fn = self
             .property_fns
             .iter()
@@ -98,10 +98,11 @@ impl Grid {
             .map(|&fi| all[fi].name.clone());
         let mut files: BTreeMap<usize, Vec<serde_json::Value>> = BTreeMap::new();
         let mut reached = 0usize;
-        // Indices past the end stand for functions that no input entered.
-        let tracked = selected.iter().map(|&fi| (fi, &all[fi])).chain((all.len()..).zip(absent));
+        // Indices past the end of `all` stand for functions that no input
+        // entered, without code in the binary.
+        let tracked = selected.iter().chain(absent).map(|&fi| (fi, model.function(fi)));
         for (fi, function) in tracked {
-            let Some(mapped) = self.mapping.function(function.name_ref, function.func_hash) else {
+            let Some(mapped) = model.mapped(fi) else {
                 continue;
             };
             // The lines the function owns, grouped by file (macro
@@ -131,7 +132,7 @@ impl Grid {
         let files_json: Vec<serde_json::Value> = files
             .iter()
             .map(|(&file, functions)| {
-                let path = self.mapping.files[file].as_str();
+                let path = map_files[file].as_str();
                 json!({
                     "path": path,
                     "display": super::display_path(path),
@@ -147,7 +148,7 @@ impl Grid {
                 // file that contains at least one of the target's lines.
                 let range = u64::from(t.target.begin_line)..=u64::from(t.target.end_line);
                 let file_idx = files.iter().position(|(&file, functions)| {
-                    super::locate::same_file(&self.mapping.files[file], &t.target.file)
+                    super::locate::same_file(&map_files[file], &t.target.file)
                         && functions
                             .iter()
                             .flat_map(|f| f["lines"].as_array().expect("rendered lines"))

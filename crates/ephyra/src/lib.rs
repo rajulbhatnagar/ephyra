@@ -103,7 +103,7 @@
 
 pub mod arbitrary;
 pub mod config;
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 pub mod coverage;
 pub mod gens;
 mod health;
@@ -222,7 +222,7 @@ pub(crate) fn file_stem(name: &str) -> String {
 }
 
 /// Write `bytes` to `<dir>/<stem of name>.<ext>`, creating `dir`.
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 pub(crate) fn write_named(
     dir: &std::path::Path,
     name: &str,

@@ -305,7 +305,7 @@ where
             shrink_stats = Some(shrinking.stats);
         }
         // The spectrum follows the first failure.
-        #[cfg(feature = "coverage")]
+        #[cfg(feature = "coverage-model")]
         if self.exec.coverage.spectrum.is_some() && !flaky && self.report.failure.is_none() {
             let neighbours = At { seed: self.report.seed, ..at };
             self.localize(&minimal, input.size, neighbours, location.as_ref());

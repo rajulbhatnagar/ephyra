@@ -11,15 +11,11 @@ use std::collections::{
 use crate::config::CoverageTarget;
 
 use super::{
-    counters::{
-        Delta,
-        Function,
-        Functions,
-    },
     locate::same_file,
-    mapping::{
+    model::{
+        Delta,
         Kind,
-        Mapping,
+        Model,
     },
 };
 
@@ -47,28 +43,29 @@ struct State {
     lines: Vec<(usize, usize, u32)>,
 }
 
-/// The configured targets, resolved against the mapping.
+/// The configured targets, resolved against a model's source map.
 pub(crate) struct Targets {
-    mapping: &'static Mapping,
     states: Vec<State>,
     /// Function index to the targets it belongs to.
     by_function: BTreeMap<usize, Vec<usize>>,
-    /// Functions without code in the binary that own target lines.
-    absent: Vec<Function>,
+    /// Functions without code in the binary that own target lines, as
+    /// indices of the model (see [`Model::function`]).
+    absent: Vec<usize>,
 }
 
 impl Targets {
-    /// Resolve targets to lines and functions; `None` without a mapping. A
-    /// function without code in the binary counts only when it is of the crate
-    /// of the normalized `filter`: a target's file is matched by the end of its
-    /// path, and every dependency has a `src/lib.rs`.
-    pub fn resolve(targets: Vec<CoverageTarget>, filter: &str) -> Option<Targets> {
-        let mapping = Mapping::get()?;
-        let all = Functions::get().all();
+    /// Resolve targets to lines and functions of `model`; `None` when it
+    /// has no source map. A function without code in the binary counts only
+    /// when it is of the crate of the normalized `filter`: a target's file is
+    /// matched by the end of its path, and every dependency has a
+    /// `src/lib.rs`.
+    pub fn resolve(model: &Model, targets: Vec<CoverageTarget>, filter: &str) -> Option<Targets> {
+        let mapping = model.map()?;
+        let all = model.functions();
         let mut states = Vec::with_capacity(targets.len());
         let mut by_function: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        let mut absent = BTreeMap::new();
-        let absent_in_crate = Functions::get().absent_in(filter);
+        let mut absent = BTreeSet::new();
+        let absent_in_crate = model.absent_in(filter);
         for target in targets {
             let mut state = State {
                 outcome: TargetOutcome {
@@ -82,7 +79,7 @@ impl Targets {
             };
             let target = &state.outcome.target;
             let files: Vec<usize> = mapping
-                .files
+                .files()
                 .iter()
                 .enumerate()
                 .filter(|(_, f)| same_file(f, &target.file))
@@ -93,8 +90,9 @@ impl Targets {
                 states.push(state);
                 continue;
             }
-            for (fi, function) in all.iter().chain(absent_in_crate.iter()).enumerate() {
-                let Some(mapped) = mapping.function(function.name_ref, function.func_hash) else {
+            for fi in (0..all.len()).chain(absent_in_crate.iter().copied()) {
+                let function = model.function(fi);
+                let Some(mapped) = model.mapped(fi) else {
                     continue;
                 };
                 let overlaps = mapped.regions.iter().any(|region| {
@@ -108,7 +106,7 @@ impl Targets {
                 }
                 if fi >= all.len() {
                     state.outcome.functions.push(function.name.clone());
-                    absent.entry(fi).or_insert_with(|| function.clone());
+                    absent.insert(fi);
                     continue;
                 }
                 // The lines of the target this function owns; a nested closure
@@ -127,7 +125,7 @@ impl Targets {
             }
             states.push(state);
         }
-        Some(Targets { mapping, states, by_function, absent: absent.into_values().collect() })
+        Some(Targets { states, by_function, absent: absent.into_iter().collect() })
     }
 
     /// The functions with code in the binary that own target lines, for the
@@ -136,8 +134,9 @@ impl Targets {
         self.by_function.keys().copied().collect()
     }
 
-    /// The functions without code in the binary that own target lines.
-    pub fn absent(&self) -> &[Function] {
+    /// The functions without code in the binary that own target lines, as
+    /// indices of the model they were resolved on.
+    pub fn absent(&self) -> &[usize] {
         &self.absent
     }
 
@@ -146,9 +145,10 @@ impl Targets {
         self.states.iter().filter(|s| s.outcome.functions.is_empty()).map(|s| &s.outcome.target)
     }
 
-    /// Note an input; returns whether it hit a target line.
-    pub fn observe(&mut self, delta: &Delta, input: u64) -> bool {
-        let all = Functions::get().all();
+    /// Note an input; returns whether it hit a target line. `model` is the
+    /// one the targets were resolved against.
+    pub fn observe(&mut self, model: &Model, delta: &Delta, input: u64) -> bool {
+        let all = model.functions();
         let mut entered: BTreeSet<usize> = BTreeSet::new();
         let mut hit: BTreeSet<usize> = BTreeSet::new();
         let mut values = Vec::new();
@@ -156,7 +156,7 @@ impl Targets {
             if !delta.fill(&all[fi].counters, &mut values) {
                 continue;
             }
-            let Some(mapped) = self.mapping.function(all[fi].name_ref, all[fi].func_hash) else {
+            let Some(mapped) = model.mapped(fi) else {
                 continue;
             };
             let counts = mapped.line_counts(&values);

@@ -3,7 +3,7 @@ index 3ea96cf..d127608 100644
 --- a/crates/ephyra/src/runner/mod.rs
 +++ b/crates/ephyra/src/runner/mod.rs
 @@ -329,8 +329,6 @@ where
-         #[cfg(feature = "coverage")]
+         #[cfg(feature = "coverage-model")]
          {
              run.lease = run.enable_coverage();
 -            // Coverage setup can wait for another run to release the process-wide lock.

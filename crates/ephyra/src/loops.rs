@@ -613,7 +613,7 @@ where
 /// `fuel` rounds are spent. Returns the ranking, or `None` without a
 /// failure or without coverage. [`Run::finish`] reports whatever the
 /// spectrum holds by then.
-#[cfg(feature = "coverage")]
+#[cfg(feature = "coverage-model")]
 pub fn localize<G, R, P>(
     run: &mut Run<G, P>,
     fuel: u64,

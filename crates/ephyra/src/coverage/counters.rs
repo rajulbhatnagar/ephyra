@@ -10,16 +10,15 @@ use std::{
         HashSet,
     },
     ops::Range,
-    sync::{
-        Arc,
-        Condvar,
-        Mutex,
-        OnceLock,
-    },
+    sync::OnceLock,
 };
 
 use super::{
     mapping::Mapping,
+    model::{
+        Delta,
+        Function,
+    },
     names,
 };
 
@@ -27,35 +26,6 @@ use super::{
 /// profile runtime is linked in.
 pub fn available() -> bool {
     cfg!(ephyra_instrumented)
-}
-
-static HELD: Mutex<bool> = Mutex::new(false);
-static FREED: Condvar = Condvar::new();
-
-/// Holds the process-wide coverage lock; dropping it releases the lock.
-/// Unlike a `MutexGuard` it may move between threads, so a [`Run`](crate::Run)
-/// can own one.
-#[derive(Debug)]
-pub(crate) struct Lease(());
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *held = false;
-        FREED.notify_one();
-    }
-}
-
-/// The process-wide lock coverage-using phases hold so that ephyra's own
-/// runs do not pollute each other's deltas. Other test threads are not
-/// stopped by it; run with `RUST_TEST_THREADS=1` for exact attribution.
-pub(crate) fn lock() -> Lease {
-    let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    while *held {
-        held = FREED.wait(held).unwrap_or_else(|poisoned| poisoned.into_inner());
-    }
-    *held = true;
-    Lease(())
 }
 
 /// The counter section (or a window of it) at one moment.
@@ -92,68 +62,8 @@ impl Snapshot {
             .filter(|(_, (before, after))| after > before)
             .map(|(index, (before, after))| (self.offset + index, after - before))
             .collect();
-        Delta { hits }
+        Delta::from_sorted(hits)
     }
-}
-
-/// Counters that increased between two snapshots, as `(index, increment)`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Delta {
-    hits: Vec<(usize, u64)>,
-}
-
-impl Delta {
-    /// The counters hit, with how many times each was incremented.
-    pub fn hits(&self) -> &[(usize, u64)] {
-        &self.hits
-    }
-
-    /// Whether any counter was hit.
-    pub fn is_empty(&self) -> bool {
-        self.hits.is_empty()
-    }
-
-    /// Whether the counter at `index` was hit.
-    pub fn touches(&self, index: usize) -> bool {
-        self.hits.binary_search_by_key(&index, |(i, _)| *i).is_ok()
-    }
-
-    /// Restrict to counters inside `range`.
-    pub fn within(&self, range: &Range<usize>) -> Delta {
-        Delta { hits: self.hits.iter().copied().filter(|(i, _)| range.contains(i)).collect() }
-    }
-
-    /// Set `values` to the increments of the counters in `range`, one slot
-    /// per counter; `false`, leaving `values` alone, when none was hit.
-    pub(crate) fn fill(&self, range: &Range<usize>, values: &mut Vec<u64>) -> bool {
-        let first = self.hits.partition_point(|(i, _)| *i < range.start);
-        if first >= self.hits.len() || self.hits[first].0 >= range.end {
-            return false;
-        }
-        values.clear();
-        values.resize(range.len(), 0);
-        for &(i, count) in &self.hits[first..] {
-            if i >= range.end {
-                break;
-            }
-            values[i - range.start] = count;
-        }
-        true
-    }
-}
-
-/// One instrumented function: its demangled name and the counters that
-/// belong to it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Function {
-    /// Demangled name, e.g. `my_crate::module::function`.
-    pub name: String,
-    /// Hash of the profile name, the key shared with the coverage mapping.
-    pub(crate) name_ref: u64,
-    /// Structural hash of the function, the other half of that key.
-    pub(crate) func_hash: u64,
-    /// Indices into a [`Snapshot`] of this function's counters.
-    pub counters: Range<usize>,
 }
 
 /// Keep the profile runtime from writing `default_<hash>_<pid>.profraw`
@@ -180,10 +90,23 @@ pub fn suppress_default_dump() {
 #[derive(Debug)]
 pub struct Functions {
     functions: Vec<Function>,
+    /// Per function, the profile name hash and the structural hash that
+    /// key it in the coverage mapping.
+    keys: Vec<(u64, u64)>,
     /// The mangled names of the binary, by hash.
     names: HashMap<u64, String>,
-    /// What [`absent_in`](Self::absent_in) found, by crate.
-    absent: Mutex<HashMap<String, Arc<[Function]>>>,
+}
+
+/// A function that the coverage mapping lists but that has no code in the
+/// binary, and so no data record and no counters: nothing calls it.
+#[derive(Clone, Debug)]
+pub(crate) struct Absent {
+    /// Its name, with no counters.
+    pub function: Function,
+    /// Its key in the coverage mapping.
+    pub key: (u64, u64),
+    /// The crate of its definition.
+    pub krate: String,
 }
 
 impl Functions {
@@ -191,8 +114,9 @@ impl Functions {
     pub fn get() -> &'static Functions {
         static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
         FUNCTIONS.get_or_init(|| {
-            let (functions, names) = runtime::functions();
-            Functions { functions, names, absent: Mutex::default() }
+            let (records, names) = runtime::functions();
+            let (functions, keys) = records.into_iter().unzip();
+            Functions { functions, keys, names }
         })
     }
 
@@ -201,35 +125,13 @@ impl Functions {
         &self.functions
     }
 
-    /// The functions defined in the crate of the normalized `filter` (in any
-    /// crate when it is empty) that have no code in the binary, and so no data
-    /// record and no counters: nothing calls them, but the coverage mapping
-    /// lists them. Found once per crate and process; empty without a mapping.
-    pub(crate) fn absent_in(&self, filter: &str) -> Arc<[Function]> {
-        let krate = filter.split("::").next().unwrap_or_default();
-        let mut absent = self.absent.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        absent.entry(krate.to_string()).or_insert_with(|| self.find_absent(krate).into()).clone()
-    }
-
+    /// The functions that `mapping` lists but that have no code in the
+    /// binary, and so no data record and no counters: nothing calls them.
     /// Instantiations of one definition count once, under the shortest name,
-    /// and not at all when any of them has a record.
-    fn find_absent(&self, krate: &str) -> Vec<Function> {
-        let Some(mapping) = Mapping::get() else { return Vec::new() };
-        // The way v0 mangling writes the crate, which most names do not mention.
-        let separated = krate.starts_with(|c: char| c == '_' || c.is_ascii_digit());
-        let separator = if separated { "_" } else { "" };
-        let mention = format!("{}{separator}{krate}", krate.len());
-        let definition = |name_ref: u64| {
-            let name = self.names.get(&name_ref)?;
-            if krate.is_empty() {
-                return names::definition(name);
-            }
-            if krate.is_ascii() && !name.contains(&mention) {
-                return None;
-            }
-            let definition = names::definition(name)?;
-            definition.strip_prefix(krate)?.starts_with("::").then_some(definition)
-        };
+    /// and not at all when any of them has a record. Each comes with the
+    /// crate of its definition, which a filter selects by.
+    pub(crate) fn absent(&self, mapping: &Mapping) -> Vec<Absent> {
+        let definition = |name_ref: u64| names::definition(self.names.get(&name_ref)?);
         // A library and an integration test can have the same crate name.
         // Compare file names because builds can remap the directory prefix.
         let source = |name_ref, func_hash| {
@@ -238,10 +140,10 @@ impl Functions {
         };
         let mut recorded = HashSet::new();
         let mut definitions: HashMap<_, HashSet<_>> = HashMap::new();
-        for f in &self.functions {
-            recorded.insert(f.name_ref);
-            if let Some(path) = definition(f.name_ref) {
-                definitions.entry(source(f.name_ref, f.func_hash)).or_default().insert(path);
+        for &(name_ref, func_hash) in &self.keys {
+            recorded.insert(name_ref);
+            if let Some(path) = definition(name_ref) {
+                definitions.entry(source(name_ref, func_hash)).or_default().insert(path);
             }
         }
         // If a record has no source mapping, match by definition alone.
@@ -256,10 +158,13 @@ impl Functions {
                 continue;
             }
             let name = names::pretty(&self.names[&name_ref]);
-            let function = Function { name, name_ref, func_hash, counters: 0..0 };
-            let shortest = absent.entry((path, file)).or_insert_with(|| function.clone());
-            if (function.name.len(), &function.name) < (shortest.name.len(), &shortest.name) {
-                *shortest = function;
+            let krate = path.split("::").next().unwrap_or_default().to_string();
+            let function = Function { name, counters: 0..0 };
+            let candidate = Absent { function, key: (name_ref, func_hash), krate };
+            let shortest = absent.entry((path, file)).or_insert_with(|| candidate.clone());
+            let (name, least) = (&candidate.function.name, &shortest.function.name);
+            if (name.len(), name) < (least.len(), least) {
+                *shortest = candidate;
             }
         }
         absent.into_values().collect()
@@ -276,7 +181,12 @@ impl Functions {
 
     /// Functions touched by `delta`.
     pub fn reached<'a>(&'a self, delta: &'a Delta) -> impl Iterator<Item = &'a Function> + 'a {
-        self.functions.iter().filter(|f| delta.hits.iter().any(|(i, _)| f.counters.contains(i)))
+        self.functions.iter().filter(|f| delta.hits().iter().any(|(i, _)| f.counters.contains(i)))
+    }
+
+    /// The mapping keys of [`all`](Functions::all), in the same order.
+    pub(crate) fn keys(&self) -> &[(u64, u64)] {
+        &self.keys
     }
 }
 
@@ -401,7 +311,9 @@ mod runtime {
         }
     }
 
-    pub(super) fn functions() -> (Vec<Function>, HashMap<u64, String>) {
+    /// The function records, each with its mapping key, and the mangled
+    /// names of the binary by hash.
+    pub(super) fn functions() -> (Vec<(Function, (u64, u64))>, HashMap<u64, String>) {
         // SAFETY: the data and names sections are static, contiguous, and
         // laid out as documented in compiler-rt's InstrProfData.inc.
         let (records, names, counters_base) = unsafe {
@@ -435,14 +347,12 @@ mod runtime {
             let name = by_ref
                 .get(&name_ref)
                 .map_or_else(|| format!("<unknown {name_ref:#x}>"), |n| names::pretty(n));
-            functions.push(Function {
-                name,
-                name_ref,
-                func_hash,
-                counters: start..start + num_counters,
-            });
+            functions.push((
+                Function { name, counters: start..start + num_counters },
+                (name_ref, func_hash),
+            ));
         }
-        functions.sort_by_key(|f| f.counters.start);
+        functions.sort_by_key(|(f, _)| f.counters.start);
         (functions, by_ref)
     }
 }
@@ -459,7 +369,7 @@ mod runtime {
         None
     }
 
-    pub(super) fn functions() -> (Vec<Function>, HashMap<u64, String>) {
+    pub(super) fn functions() -> (Vec<(Function, (u64, u64))>, HashMap<u64, String>) {
         Default::default()
     }
 
@@ -535,9 +445,11 @@ mod tests {
                 "{:?}",
                 &functions.all()[..5.min(functions.all().len())]
             );
-            assert!(!functions.absent_in("ephyra").is_empty());
+            let model = super::super::in_process::model().expect("the coverage feature");
+            assert!(!model.absent_in("ephyra").is_empty());
             // `rand_chacha` defines the impls of `rand_core` traits for its types.
-            let absent = functions.absent_in("rand_core");
+            let absent: Vec<_> =
+                model.absent_in("rand_core").into_iter().map(|i| model.function(i)).collect();
             assert!(!absent.iter().any(|f| f.name.contains("rand_chacha")), "{absent:?}");
             // Running code increments its counters.
             let before = snapshot().unwrap();

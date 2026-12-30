@@ -140,7 +140,7 @@ index 9047e4a..ab9cb5c 100644
 -            }
 +            Naming { name: config.signature.clone(), limit: config.report.truncate_debug_at }
          });
-         #[cfg_attr(not(feature = "coverage"), allow(unused_mut))]
+         #[cfg_attr(not(feature = "coverage-model"), allow(unused_mut))]
          let mut run = Run {
 diff --git a/crates/ephyra/src/runner/panic.rs b/crates/ephyra/src/runner/panic.rs
 index 8a37148..c664a6b 100644
