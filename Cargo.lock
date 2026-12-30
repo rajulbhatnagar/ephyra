@@ -178,6 +178,7 @@ version = "0.0.2"
 dependencies = [
  "ephyra-macros",
  "insta",
+ "libc",
  "miniz_oxide",
  "object",
  "rand_chacha",

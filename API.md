@@ -345,6 +345,24 @@ or one JSON line per target in `.ephyra/targets.jsonl`. Fault localization
 runs on a failure with coverage on and adds `suspects` to the report
 (`report.locate`).
 
+## Worker processes (feature `worker`, Linux)
+
+`ephyra::worker` drives a program in another language as a long-lived worker
+that reads one JSON request per line on stdin and writes one reply per line
+on stdout: `{"id":1,"seed":...,"deadline_ms":...,"input":...}` in,
+`{"id":1,"output":...}` out.
+
+| Item | Does |
+|---|---|
+| `Worker::spawn(WorkerSpec::new("python3").args(["worker.py"]))` | Starts it, in its own process group |
+| `worker.call(&input)` / `call_line(json)` | One request; `Err(WorkerFailure)` on a crash, timeout, protocol error or failed start |
+| `failure.fail()` | Fails the property, with a signature per kind and common signal |
+| `WorkerSpec::env(Env::clear().pass([..]).set(k, v))` | The environment: cleared by default, plus `PATH` |
+| `.timeout`, `.startup_timeout`, `.grace`, `.stderr_tail`, `.max_message`, `.state_dir` | Limits and where live workers are recorded |
+| `.restart(Restart::AfterWorkerFailure / EveryN(n) / EveryCase)`, `worker.recycle()` | When a fresh worker is started |
+| `worker.warnings()`, `worker.stats()`, `worker.leftovers()` | What was not blamed on an input (deaths or stray output between requests, a failure a fresh worker did not repeat), counts, workers an earlier run left |
+| `worker::seed_of(&input)` | The request's `seed`: FNV-1a over the canonical JSON |
+
 ## The `ephyra` command
 
 `cargo install ephyra-cli`.
@@ -365,6 +383,7 @@ The CLI instruments builds by default; pass `--no-instrument`, or set
 - Integer generators for `i128` or `u128`.
 - A per-test timeout, or process isolation.
 - A public `Report::new`.
-- A driver for subprocesses or servers: write it (spawn, feed input, compare
-  output, with a timeout).
+- A driver for servers (a program that listens on a port, or daemonises), or
+  for subprocesses on macOS and Windows: `ephyra::worker` (below) drives a
+  worker process on Linux.
 - Automatic seeding from files: read them and `pool.invest(...)` them.

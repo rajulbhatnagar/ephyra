@@ -29,7 +29,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-ephyra = { path = "$pkg/ephyra-$version", features = ["coverage"] }
+ephyra = { path = "$pkg/ephyra-$version", features = ["coverage", "worker"] }
 
 [patch.crates-io]
 ephyra-macros = { path = "$pkg/ephyra-macros-$macros_version" }

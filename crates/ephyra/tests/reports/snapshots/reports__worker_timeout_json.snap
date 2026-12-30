@@ -1,0 +1,96 @@
+---
+source: crates/ephyra/tests/reports/main.rs
+expression: "serde_json::to_string_pretty(&report).expect(\"report serializes\")"
+---
+{
+  "name": "worker_timeout",
+  "status": "Failed",
+  "seed": 24301,
+  "tests": 0,
+  "unique_tests": 0,
+  "discarded": 0,
+  "iterations": 1,
+  "stopped_by_budget": false,
+  "max_size": 100,
+  "duration": "[duration]",
+  "gen_time": "[duration]",
+  "prop_time": "[duration]",
+  "distinct_inputs_ratio": 1.0,
+  "distinct_growth": {
+    "points": [
+      [
+        1,
+        1
+      ]
+    ]
+  },
+  "features": {},
+  "timing": {
+    "prop": {
+      "median": "[duration]",
+      "p90": "[duration]",
+      "max": "[duration]"
+    },
+    "generation": {
+      "median": "[duration]",
+      "p90": "[duration]",
+      "max": "[duration]"
+    },
+    "slowest": "[input]"
+  },
+  "samples": [],
+  "failure": {
+    "kind": "Panic",
+    "message": "worker timed out on request 3, after answering 0 requests since it started: no reply within [time], so its process group was killed\n  stderr (last 12 of 12 bytes):\n    | thinking...",
+    "location": {
+      "file": "crates/ephyra/src/worker/failure.rs",
+      "line": "[L]",
+      "column": "[C]"
+    },
+    "original": {
+      "debug": "true",
+      "truncated": false
+    },
+    "size": 0,
+    "iteration": 0,
+    "shrunk": {
+      "debug": "false",
+      "truncated": false
+    },
+    "replay": {
+      "seed": 24301,
+      "iteration": 0
+    },
+    "seed": 24301,
+    "flaky": false,
+    "shrink": {
+      "steps": 1,
+      "accepted": 1,
+      "rejected_seen": 0,
+      "budget_exhausted": false,
+      "duration": "[duration]"
+    }
+  },
+  "abort": null,
+  "replay": null,
+  "regressions": {
+    "file": null,
+    "replayed": 0,
+    "stale": 0,
+    "saved": false
+  },
+  "target": null,
+  "profraw": null,
+  "coverage_html": null,
+  "run": {
+    "package": "ephyra",
+    "kind": "test",
+    "target": "reports",
+    "test": "worker_reports::worker_timeout"
+  },
+  "covers": {},
+  "labels": {},
+  "sizes": {},
+  "discard_reasons": {},
+  "health": []
+}
