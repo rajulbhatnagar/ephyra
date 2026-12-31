@@ -92,8 +92,9 @@ jobs:
       - run: cargo test -p ephyra --features worker --doc
       # Worker coverage: the wire source, its report contract, the snapshots of its
       # lines and the Python shim under the runner's python3 (3.12 or later; the
-      # shim test says so and skips otherwise).
-      - run: cargo test -p ephyra --features worker,coverage-model --lib --test worker_contract --test reports --test report_contract --test python_shim
+      # shim test says so and skips otherwise), and the Java worker (it needs
+      # java, javac and the JaCoCo jars in JACOCO_DIR, and skips without them).
+      - run: cargo test -p ephyra --features worker,coverage-model --lib --test worker_contract --test reports --test report_contract --test python_shim --test java_jacoco
       # The LLVM child source: builds a continuous-mode child with this rustc.
       - run: cargo test -p ephyra --features worker,coverage --lib coverage::
 

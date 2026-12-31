@@ -93,6 +93,8 @@ const MAX_NAME: usize = 1024;
 const MAX_SOURCE_NAME: usize = 64;
 /// The most bytes of function names the table holds.
 const MAX_NAME_BYTES: usize = 64 << 20;
+/// The most notes a run's health takes from [`WireCoverage::note_once`].
+const MAX_NOTES: usize = 32;
 /// The most lines one function may span, first to last: the grid shows each.
 const MAX_SPAN: u32 = 1 << 16;
 
@@ -186,6 +188,10 @@ struct State {
     last_at: Option<(String, u32)>,
     /// Problems since the run started, for the report.
     notes: Vec<String>,
+    /// Problems that hold for every run (what a translated table left out).
+    standing: Vec<String>,
+    /// The keys of the notes [`WireCoverage::note_once`] took this run.
+    noted: std::collections::HashSet<u64>,
     /// The table refused something during this run, and that was noted.
     full_noted: bool,
     /// The next request should go to a fresh worker process.
@@ -214,6 +220,8 @@ impl WireCoverage {
             at: None,
             last_at: None,
             notes: Vec::new(),
+            standing: Vec::new(),
+            noted: std::collections::HashSet::new(),
             full_noted: false,
             recycle: false,
         };
@@ -244,6 +252,29 @@ impl WireCoverage {
     pub fn failed(&self, why: &str) {
         let mut state = self.lock();
         state.missing.get_or_insert_with(|| clean(why, MAX_PATH));
+    }
+
+    /// Apply table additions (and a source description) that are not a reply: what a
+    /// translated source (JaCoCo's) announces to a fresh worker process.
+    #[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn announce(&self, ephyra: &Value) {
+        self.lock().apply(ephyra);
+    }
+
+    /// Note a problem for this run's health once per `key` (at most `MAX_NOTES` notes a
+    /// run): `note` is made only for a key not seen this run.
+    #[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn note_once(&self, key: u64, note: impl FnOnce() -> String) {
+        let mut state = self.lock();
+        if state.notes.len() < MAX_NOTES && state.noted.insert(key) {
+            state.notes.push(note());
+        }
+    }
+
+    /// Problems that hold for every run, in each run's health.
+    #[cfg_attr(not(all(feature = "worker", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn set_standing_notes(&self, notes: Vec<String>) {
+        self.lock().standing = notes;
     }
 
     /// Install the reader of file contents for the grid.
@@ -517,6 +548,7 @@ impl CoverageSource for WireCoverage {
         state.at = None;
         state.last_at = None;
         state.notes.clear();
+        state.noted.clear();
         state.full_noted = false;
         // A worker that reports each line once only has reported, to an earlier run,
         // lines this run may reach again: it starts afresh.
@@ -550,7 +582,8 @@ impl CoverageSource for WireCoverage {
     }
 
     fn health(&self) -> Vec<String> {
-        self.lock().notes.clone()
+        let state = self.lock();
+        state.standing.iter().chain(&state.notes).cloned().collect()
     }
 }
 
