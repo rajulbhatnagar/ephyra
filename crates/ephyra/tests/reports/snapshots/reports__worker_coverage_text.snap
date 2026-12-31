@@ -1,0 +1,21 @@
+---
+source: crates/ephyra/tests/reports/main.rs
+expression: report.to_string()
+---
+ephyra: ok, 456 tests passed (10 distinct, 0 discarded) in [time], seed 24301
+  guided search: 256 mutated inputs from coverage-novel seeds
+  coverage source: sh (lines)
+  missing coverage: 58 inputs
+  coverage: 2 of 3 functions reached, 4 of 5 counters
+  never reached: app::never
+  target f.sh:5: hit by 225 inputs (first at input 2)
+  worker: 0 spawns, 0 crashes, 0 timeouts
+  timing: property median [time], p90 [time], max [time]; generation median [time], p90 [time], max [time]
+    slowest input: [input]
+  sample (random, iteration 0, size 0): 1
+  sample (mutation, iteration 255, size 8): 6
+  sample (mutation, iteration 253, size 7): 0
+  sample (mutation, iteration 372, size 8): 9
+  sample (mutation, iteration 426, size 8): 8
+  warning [coverage_missing]: 58 inputs have no coverage, so novelty, the targets and fault localization skipped them; the first: a hit on counter 99, outside its table of 5
+  warning [low_distinct_inputs]: only 2% of generated inputs were distinct and the last new one appeared at input 30; the generator's space is small or max_size (100) is too low

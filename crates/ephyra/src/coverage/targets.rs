@@ -34,6 +34,10 @@ pub struct TargetOutcome {
     pub first_hit_at: Option<u64>,
     /// Inputs that entered any of the target's functions.
     pub function_inputs: u64,
+    /// Whether a call outside the inputs (one the runner did not bracket, such
+    /// as its rerun of a failing input) executed a line inside the target.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
 }
 
 struct State {
@@ -60,23 +64,39 @@ impl Targets {
     /// matched by the end of its path, and every dependency has a
     /// `src/lib.rs`.
     pub fn resolve(model: &Model, targets: Vec<CoverageTarget>, filter: &str) -> Option<Targets> {
-        let mapping = model.map()?;
-        let all = model.functions();
-        let mut states = Vec::with_capacity(targets.len());
-        let mut by_function: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        let mut absent = BTreeSet::new();
+        model.map()?;
+        let states = targets
+            .into_iter()
+            .map(|target| {
+                State {
+                    outcome: TargetOutcome {
+                        target,
+                        functions: Vec::new(),
+                        hits: 0,
+                        first_hit_at: None,
+                        function_inputs: 0,
+                        outside: false,
+                    },
+                    lines: Vec::new(),
+                }
+            })
+            .collect();
+        let mut targets = Targets { states, by_function: BTreeMap::new(), absent: Vec::new() };
+        targets.grow(model, 0);
+        targets.absent = targets.owners_without_code(model, filter);
+        Some(targets)
+    }
+
+    /// The functions of `model` without code in the binary, of the crate of
+    /// the normalized `filter`, that own target lines; each target names
+    /// them after its functions with code. A model that grows has none.
+    fn owners_without_code(&mut self, model: &Model, filter: &str) -> Vec<usize> {
+        let Some(mapping) = model.map() else {
+            return Vec::new();
+        };
         let absent_in_crate = model.absent_in(filter);
-        for target in targets {
-            let mut state = State {
-                outcome: TargetOutcome {
-                    target,
-                    functions: Vec::new(),
-                    hits: 0,
-                    first_hit_at: None,
-                    function_inputs: 0,
-                },
-                lines: Vec::new(),
-            };
+        let mut owners = BTreeSet::new();
+        for state in &mut self.states {
             let target = &state.outcome.target;
             let files: Vec<usize> = mapping
                 .files()
@@ -87,11 +107,50 @@ impl Targets {
                 .collect();
             let range = target.begin_line..=target.end_line;
             if files.is_empty() || range.is_empty() {
-                states.push(state);
                 continue;
             }
-            for fi in (0..all.len()).chain(absent_in_crate.iter().copied()) {
-                let function = model.function(fi);
+            for &fi in &absent_in_crate {
+                let Some(mapped) = model.mapped(fi) else {
+                    continue;
+                };
+                let overlaps = mapped.regions.iter().any(|region| {
+                    matches!(region.kind, Kind::Code | Kind::Branch)
+                        && files.contains(&region.file)
+                        && region.start_line <= *range.end()
+                        && *range.start() <= region.end_line
+                });
+                if overlaps {
+                    state.outcome.functions.push(model.function(fi).name.clone());
+                    owners.insert(fi);
+                }
+            }
+        }
+        owners.into_iter().collect()
+    }
+
+    /// Resolve the targets against the functions of `model` from index `from`
+    /// on, which it gained since they were last resolved; returns the
+    /// functions that now own target lines.
+    pub fn grow(&mut self, model: &Model, from: usize) -> Vec<usize> {
+        let Some(mapping) = model.map() else {
+            return Vec::new();
+        };
+        let all = model.functions();
+        let mut owners = BTreeSet::new();
+        for (si, state) in self.states.iter_mut().enumerate() {
+            let target = &state.outcome.target;
+            let files: Vec<usize> = mapping
+                .files()
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| same_file(f, &target.file))
+                .map(|(i, _)| i)
+                .collect();
+            let range = target.begin_line..=target.end_line;
+            if files.is_empty() || range.is_empty() {
+                continue;
+            }
+            for (fi, function) in all.iter().enumerate().skip(from) {
                 let Some(mapped) = model.mapped(fi) else {
                     continue;
                 };
@@ -102,11 +161,6 @@ impl Targets {
                         && *range.start() <= region.end_line
                 });
                 if !overlaps {
-                    continue;
-                }
-                if fi >= all.len() {
-                    state.outcome.functions.push(function.name.clone());
-                    absent.insert(fi);
                     continue;
                 }
                 // The lines of the target this function owns; a nested closure
@@ -120,12 +174,12 @@ impl Targets {
                 }
                 if any {
                     state.outcome.functions.push(function.name.clone());
-                    by_function.entry(fi).or_default().push(states.len());
+                    self.by_function.entry(fi).or_default().push(si);
+                    owners.insert(fi);
                 }
             }
-            states.push(state);
         }
-        Some(Targets { states, by_function, absent: absent.into_iter().collect() })
+        owners.into_iter().collect()
     }
 
     /// The functions with code in the binary that own target lines, for the
@@ -179,6 +233,28 @@ impl Targets {
             outcome.first_hit_at.get_or_insert(input);
         }
         !hit.is_empty()
+    }
+
+    /// Credit the run, not an input, with `delta`: a target it reaches is marked
+    /// as reached outside the inputs.
+    pub fn credit_run(&mut self, model: &Model, delta: &Delta) {
+        let all = model.functions();
+        let mut values = Vec::new();
+        for (&fi, owners) in &self.by_function {
+            if !delta.fill(&all[fi].counters, &mut values) {
+                continue;
+            }
+            let Some(mapped) = model.mapped(fi) else {
+                continue;
+            };
+            let counts = mapped.line_counts(&values);
+            for &si in owners {
+                let state = &mut self.states[si];
+                state.outcome.outside |= state.lines.iter().any(|&(f, file, line)| {
+                    f == fi && counts.get(&(file, line)).is_some_and(|c| *c > 0)
+                });
+            }
+        }
     }
 
     /// The outcome of every target.

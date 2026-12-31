@@ -123,6 +123,15 @@
 //! every condition separately; nothing else changes. Use it when a bug hides
 //! in a condition that is evaluated on every run but decided differently.
 //!
+//! # Coverage sources
+//!
+//! Coverage need not come from this binary's counters: a [`CoverageSource`]
+//! ([`source`]) supplies a model and per-input deltas from elsewhere, such as
+//! a worker process that reports the lines each request ran ([`wire`]). Set
+//! one with `Config::coverage_source`; the report then names it on its
+//! `coverage source:` line (in-process coverage reads `in-process`), and an
+//! uninstrumented binary can use one with `coverage-model` alone.
+//!
 //! # Features
 //!
 //! `coverage` is `coverage-model` plus the in-process reader of this
@@ -146,8 +155,10 @@ pub(crate) mod model;
 #[cfg(feature = "coverage")]
 #[cfg_attr(not(ephyra_instrumented), allow(dead_code))]
 mod names;
+pub mod source;
 pub(crate) mod targets;
 pub(crate) mod tracker;
+pub mod wire;
 
 pub(crate) use {
     in_process::{
@@ -194,6 +205,13 @@ pub use {
     model::{
         Delta,
         Function,
+        LineTable,
+        Model,
+    },
+    source::{
+        CaseCoverage,
+        CoverageSource,
+        SourceInfo,
     },
     targets::TargetOutcome,
     tracker::Summary,

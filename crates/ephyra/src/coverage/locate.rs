@@ -217,34 +217,41 @@ impl Spectrum {
     /// [`Model::functions`]); `None` when `model` has no source map.
     pub fn new(model: &Model, selected: &[usize]) -> Option<Spectrum> {
         model.map()?;
+        let mut spectrum =
+            Spectrum { entries: Vec::new(), groups: Vec::new(), passing: 0, failing: 0 };
+        spectrum.extend(model, selected);
+        Some(spectrum)
+    }
+
+    /// Add columns for the regions of `more` (indices into [`Model::functions`]
+    /// of a model that grew from the one the spectrum was made for): the rows
+    /// observed before did not reach them.
+    pub fn extend(&mut self, model: &Model, more: &[usize]) {
         let all = model.functions();
-        let mut entries = Vec::new();
-        let mut groups = Vec::new();
-        for &index in selected {
+        for &index in more {
             let function = &all[index];
             let Some(mapped) = model.mapped(index) else {
                 continue;
             };
-            let start = entries.len();
+            let start = self.entries.len();
             for (region, r) in mapped.regions.iter().enumerate() {
                 match r.kind {
-                    Kind::Code => entries.push(Entry::new(index, region, false)),
+                    Kind::Code => self.entries.push(Entry::new(index, region, false)),
                     Kind::Branch => {
-                        entries.push(Entry::new(index, region, false));
-                        entries.push(Entry::new(index, region, true));
+                        self.entries.push(Entry::new(index, region, false));
+                        self.entries.push(Entry::new(index, region, true));
                     },
                     _ => {},
                 }
             }
-            if entries.len() > start {
-                groups.push(Group {
+            if self.entries.len() > start {
+                self.groups.push(Group {
                     counters: function.counters.clone(),
-                    entries: start..entries.len(),
+                    entries: start..self.entries.len(),
                 });
             }
         }
-        groups.sort_by_key(|g| g.counters.start);
-        Some(Spectrum { entries, groups, passing: 0, failing: 0 })
+        self.groups.sort_by_key(|g| g.counters.start);
     }
 
     /// Add one run's coverage as a passing or failing row.
@@ -269,12 +276,13 @@ impl Spectrum {
                 if count == 0 {
                     continue;
                 }
+                // Counts from a worker can be anything: saturate.
                 if failing {
                     entry.ef += 1;
-                    entry.failing_count += count;
+                    entry.failing_count = entry.failing_count.saturating_add(count);
                 } else {
                     entry.ep += 1;
-                    entry.passing_count += count;
+                    entry.passing_count = entry.passing_count.saturating_add(count);
                 }
             }
         }

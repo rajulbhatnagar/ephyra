@@ -200,6 +200,10 @@ impl Functions {
     }
 }
 
+/// The profile's records, each with its key, and the names section by name
+/// hash, as the runtime reads them.
+type Records = (Vec<(Function, (u64, u64))>, HashMap<u64, String>);
+
 /// A snapshot of the whole counter section, or `None` when uninstrumented.
 pub fn snapshot() -> Option<Snapshot> {
     runtime::counters(None).map(|counters| Snapshot { offset: 0, counters })
@@ -323,7 +327,7 @@ mod runtime {
 
     /// The function records, each with its mapping key, and the mangled
     /// names of the binary by hash.
-    pub(super) fn functions() -> (Vec<(Function, (u64, u64))>, HashMap<u64, String>) {
+    pub(super) fn functions() -> super::Records {
         // SAFETY: the data and names sections are static, contiguous, and
         // laid out as documented in compiler-rt's InstrProfData.inc.
         let (records, names, counters_base) = unsafe {
@@ -385,15 +389,11 @@ mod runtime {
 mod runtime {
     pub fn set_dumped() {}
 
-    use std::collections::HashMap;
-
-    use super::Function;
-
     pub(super) fn counters(_range: Option<std::ops::Range<usize>>) -> Option<Vec<u64>> {
         None
     }
 
-    pub(super) fn functions() -> (Vec<(Function, (u64, u64))>, HashMap<u64, String>) {
+    pub(super) fn functions() -> super::Records {
         Default::default()
     }
 

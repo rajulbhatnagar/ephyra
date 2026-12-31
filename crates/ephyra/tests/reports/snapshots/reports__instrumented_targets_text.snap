@@ -4,6 +4,7 @@ expression: report.to_string()
 ---
 ephyra: ok, 100200 tests passed (201 distinct, 0 discarded) in [time], seed 24301
   guided search: 100000 mutated inputs from coverage-novel seeds
+  coverage source: in-process
   coverage: 2 of 3 functions in `reports::planted` reached, 5 of 5 counters
   never reached: reports::planted::never_called
   target tests/reports/planted.rs:14: never reached; `reports::planted::classify` entered by 100200 inputs

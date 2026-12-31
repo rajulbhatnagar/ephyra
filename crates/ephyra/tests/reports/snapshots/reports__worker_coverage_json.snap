@@ -1,0 +1,206 @@
+---
+source: crates/ephyra/tests/reports/main.rs
+expression: "serde_json::to_string_pretty(&report).expect(\"report serializes\")"
+---
+{
+  "name": "worker_coverage",
+  "status": "Passed",
+  "seed": 24301,
+  "tests": 456,
+  "unique_tests": 10,
+  "discarded": 0,
+  "iterations": 456,
+  "stopped_by_budget": false,
+  "max_size": 100,
+  "duration": "[duration]",
+  "gen_time": "[duration]",
+  "prop_time": "[duration]",
+  "distinct_inputs_ratio": 0.021929824561403508,
+  "distinct_growth": {
+    "points": [
+      [
+        1,
+        1
+      ],
+      [
+        2,
+        2
+      ],
+      [
+        4,
+        3
+      ],
+      [
+        5,
+        4
+      ],
+      [
+        6,
+        5
+      ],
+      [
+        7,
+        6
+      ],
+      [
+        8,
+        7
+      ],
+      [
+        13,
+        8
+      ],
+      [
+        19,
+        9
+      ],
+      [
+        30,
+        10
+      ]
+    ]
+  },
+  "features": {},
+  "timing": {
+    "prop": {
+      "median": "[duration]",
+      "p90": "[duration]",
+      "max": "[duration]"
+    },
+    "generation": {
+      "median": "[duration]",
+      "p90": "[duration]",
+      "max": "[duration]"
+    },
+    "slowest": "[input]"
+  },
+  "samples": [
+    {
+      "debug": "1",
+      "origin": "random",
+      "size": 0,
+      "iteration": 0
+    },
+    {
+      "debug": "6",
+      "origin": "mutation",
+      "size": 8,
+      "iteration": 255
+    },
+    {
+      "debug": "0",
+      "origin": "mutation",
+      "size": 7,
+      "iteration": 253
+    },
+    {
+      "debug": "9",
+      "origin": "mutation",
+      "size": 8,
+      "iteration": 372
+    },
+    {
+      "debug": "8",
+      "origin": "mutation",
+      "size": 8,
+      "iteration": 426
+    }
+  ],
+  "failure": null,
+  "abort": null,
+  "replay": null,
+  "regressions": {
+    "file": null,
+    "replayed": 0,
+    "stale": 0,
+    "saved": false
+  },
+  "target": {
+    "scored": false,
+    "iterations": 256,
+    "improvements": 1,
+    "best_score": 0.0,
+    "best_debug": "1"
+  },
+  "coverage": {
+    "filter": "",
+    "functions_reached": 2,
+    "functions_total": 3,
+    "counters_hit": 4,
+    "counters_total": 5,
+    "inputs": 398,
+    "novel_inputs": 4,
+    "last_novelty_at": 6,
+    "unreached": [
+      "app::never"
+    ],
+    "partial": [],
+    "growth": {
+      "points": [
+        [
+          1,
+          2
+        ],
+        [
+          2,
+          4
+        ]
+      ]
+    },
+    "targets": [
+      {
+        "target": {
+          "file": "f.sh",
+          "begin_line": 5,
+          "end_line": 5
+        },
+        "functions": [
+          "app::big"
+        ],
+        "hits": 225,
+        "first_hit_at": 2,
+        "function_inputs": 225
+      }
+    ],
+    "source": "sh (lines)",
+    "has_counts": true,
+    "missing": 58
+  },
+  "worker": {
+    "spawns": 0,
+    "crashes": 0,
+    "timeouts": 0
+  },
+  "profraw": null,
+  "coverage_html": null,
+  "run": {
+    "package": "ephyra",
+    "kind": "test",
+    "target": "reports",
+    "test": "worker_reports::worker_coverage"
+  },
+  "covers": {},
+  "labels": {},
+  "sizes": {
+    "0": 1,
+    "1": 2,
+    "2": 4,
+    "3": 8,
+    "4": 16,
+    "5": 32,
+    "6": 64,
+    "7": 128,
+    "8": 201
+  },
+  "discard_reasons": {},
+  "health": [
+    {
+      "kind": "coverage_missing",
+      "message": "58 inputs have no coverage, so novelty, the targets and fault localization skipped them; the first: a hit on counter 99, outside its table of 5"
+    },
+    {
+      "kind": "low_distinct_inputs",
+      "message": "only 2% of generated inputs were distinct and the last new one appeared at input 30; the generator's space is small or max_size (100) is too low"
+    }
+  ]
+}

@@ -10,6 +10,7 @@ ephyra: FAILED, property panicked: planted: too large
   after 1 passing tests (1 distinct, 0 discarded) in [time]
   reproduce: EPHYRA_REPLAY=24301:1
   or rerun the whole search: Config::default().seed(24301)
+  coverage source: in-process
   coverage: 2 of 3 functions in `reports::planted` reached, 5 of 5 counters
   never reached: reports::planted::never_called
   suspects (68 passing and 36 failing runs over 9 regions):

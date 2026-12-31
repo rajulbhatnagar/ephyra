@@ -130,6 +130,10 @@ use std::{
         Command,
         Stdio,
     },
+    sync::{
+        Arc,
+        Mutex,
+    },
     time::{
         Duration,
         Instant,
@@ -268,6 +272,7 @@ pub struct WorkerSpec {
     stderr_tail: usize,
     max_message: usize,
     state_dir: Option<PathBuf>,
+    source_roots: Vec<PathBuf>,
 }
 
 impl WorkerSpec {
@@ -289,6 +294,7 @@ impl WorkerSpec {
             stderr_tail: 4096,
             max_message: 1 << 20,
             state_dir: Some(PathBuf::from(".ephyra/workers")),
+            source_roots: Vec::new(),
         }
     }
 
@@ -358,6 +364,22 @@ impl WorkerSpec {
         self.state_dir = dir;
         self
     }
+
+    /// Directories whose files the coverage grid may show the contents of, for the
+    /// files the worker's coverage names. Default none: the grid shows file names
+    /// without contents, since a worker could name any file (the repository's `.env`,
+    /// say). A file is read only when its path lies below one of these, no component
+    /// below the root starts with a dot (`.git`, `.env`, `..`; a lone `.` is dropped
+    /// first, as paths do), no component is a link (each is opened without following
+    /// links), it is a regular file, it is at most 2 MB and it is UTF-8.
+    /// A relative root is resolved against this process's working directory at spawn,
+    /// and a root matches the worker's file names both as given and with its own links
+    /// resolved; a relative file name from the worker is resolved against the worker's
+    /// working directory.
+    pub fn source_roots<P: Into<PathBuf>>(mut self, roots: impl IntoIterator<Item = P>) -> Self {
+        self.source_roots.extend(roots.into_iter().map(Into::into));
+        self
+    }
 }
 
 /// Counts of what a [`Worker`] did.
@@ -369,6 +391,11 @@ pub struct WorkerStats {
     pub answered: u64,
     /// Calls that failed.
     pub failures: u64,
+    /// Requests during which the worker died, whether or not the call failed for it
+    /// (a fresh worker may have answered the request again).
+    pub crashes: u64,
+    /// Requests the worker did not answer in time.
+    pub timeouts: u64,
     /// Notes in [`Worker::warnings`]: workers found dead, talking out of turn or with
     /// stdout closed between requests; crashes and protocol errors not blamed on the
     /// input in flight, or that a fresh worker then failed differently on; and stops
@@ -392,7 +419,12 @@ pub struct Worker {
     spec: WorkerSpec,
     live: Option<Live>,
     next_id: u64,
-    stats: WorkerStats,
+    /// Shared with the [`observer`](Worker::observer).
+    stats: Arc<Mutex<WorkerStats>>,
+    /// The coverage the worker reports, shared with its
+    /// [`coverage_source`](Worker::coverage_source).
+    #[cfg(feature = "coverage-model")]
+    coverage: Arc<crate::coverage::wire::WireCoverage>,
     warnings: Vec<String>,
     leftovers: Vec<Leftover>,
     /// For a state directory given relative, the working directory at spawn: the
@@ -407,7 +439,7 @@ impl std::fmt::Debug for Worker {
         f.debug_struct("Worker")
             .field("program", &self.spec.program)
             .field("pid", &self.pid())
-            .field("stats", &self.stats)
+            .field("stats", &self.stats())
             .finish_non_exhaustive()
     }
 }
@@ -487,14 +519,62 @@ impl Worker {
             spec,
             live: None,
             next_id: 1,
-            stats: WorkerStats::default(),
+            stats: Arc::default(),
+            #[cfg(feature = "coverage-model")]
+            coverage: Arc::new(crate::coverage::wire::WireCoverage::new()),
             warnings: Vec::new(),
             leftovers,
             state_base,
             unrecorded: false,
         };
+        #[cfg(feature = "coverage-model")]
+        worker.read_sources_below(&here);
         worker.live = Some(worker.start()?);
         Ok(worker)
+    }
+
+    /// The coverage this worker reports in the `ephyra` key of its replies, as a
+    /// source for [`Config::coverage_source`](crate::Config::coverage_source). Take it
+    /// before the property's closure moves the worker. The format is the generic wire
+    /// format of [`coverage::wire`](crate::coverage::wire); `ephyra worker-shim python`
+    /// writes out a Python worker that speaks it.
+    #[cfg(feature = "coverage-model")]
+    pub fn coverage_source(&self) -> crate::config::SourceHandle {
+        crate::config::SourceHandle::new(Arc::clone(&self.coverage) as _)
+    }
+
+    /// An observer for [`Config::observer`](crate::Config::observer), so the report
+    /// says how many worker processes this one started, and how many requests crashed or
+    /// timed out, during each run. A process started before the run (by
+    /// [`Worker::spawn`], say) is not counted: `0 spawns` means the run kept the
+    /// process it found. Take it before the property's closure moves the worker.
+    pub fn observer(&self) -> crate::config::Observer {
+        let base = Mutex::new(*lock(&self.stats));
+        crate::config::Observer::new(Arc::new(StatsObserver {
+            stats: Arc::clone(&self.stats),
+            base,
+        }))
+    }
+
+    /// Install the coverage source's reader of file contents: files below
+    /// [`WorkerSpec::source_roots`] only.
+    #[cfg(feature = "coverage-model")]
+    fn read_sources_below(&self, here: &Path) {
+        if self.spec.source_roots.is_empty() {
+            return;
+        }
+        // Each root as given and with its links and `..` resolved, whichever way the
+        // worker names its files.
+        let roots: Vec<PathBuf> = self
+            .spec
+            .source_roots
+            .iter()
+            .map(|r| here.join(r))
+            .flat_map(|r| [r.canonicalize().ok(), Some(r)])
+            .flatten()
+            .collect();
+        let cwd = self.spec.cwd.clone().unwrap_or_else(|| here.to_path_buf());
+        self.coverage.set_reader(Box::new(move |file| read_source(&roots, &cwd, file)));
     }
 
     /// Send `input` and return the reply's `output`. A failure tears the worker down; the
@@ -512,8 +592,10 @@ impl Worker {
             .unwrap_or_else(|e| panic!("worker input does not serialize to JSON: {e}"));
         let (request, served, output) = self.exchange(&input)?;
         serde_json::from_value(output).map_err(|e| {
-            self.stats.failures += 1;
-            self.stats.answered -= 1;
+            self.count(|stats| {
+                stats.failures += 1;
+                stats.answered -= 1;
+            });
             let mut live = self.live.take();
             let stderr = live.as_mut().map_or_else(Tail::default, |live| {
                 live.teardown();
@@ -568,7 +650,11 @@ impl Worker {
 
     /// What the worker did so far.
     pub fn stats(&self) -> WorkerStats {
-        self.stats
+        *lock(&self.stats)
+    }
+
+    fn count(&self, f: impl FnOnce(&mut WorkerStats)) {
+        f(&mut lock(&self.stats));
     }
 
     /// What workers did that was not blamed on an input: died, wrote to stdout or closed
@@ -590,6 +676,11 @@ impl Worker {
     fn exchange(&mut self, input: &Value) -> Result<(u64, u64, Value), WorkerFailure> {
         self.check_between_requests();
         self.retire_if_due();
+        // A source that reports each line once per worker process starts a run afresh.
+        #[cfg(feature = "coverage-model")]
+        if self.coverage.take_recycle() {
+            self.recycle();
+        }
         let result = match self.attempt(input) {
             // A worker that had answered before and then crashed or broke the protocol with
             // this request in flight may have been doing so already, from what followed its
@@ -628,8 +719,10 @@ impl Worker {
             },
             result => result.map_err(|(failure, _)| failure),
         };
-        if result.is_err() {
-            self.stats.failures += 1;
+        if let Err(_failure) = &result {
+            self.count(|stats| stats.failures += 1);
+            #[cfg(feature = "coverage-model")]
+            self.coverage.failed(&format!("request {}: {}", _failure.request, _failure.what()));
         }
         result
     }
@@ -660,27 +753,38 @@ impl Worker {
         let output = match live.transact(&line, limit, self.spec.max_message) {
             Ok(reply) => {
                 match parse_reply(&reply, id) {
-                    Ok(output) => output,
+                    Ok((output, _ephyra)) => {
+                        #[cfg(feature = "coverage-model")]
+                        self.coverage.reply(_ephyra.as_ref());
+                        output
+                    },
                     Err((detail, ours)) => {
                         return Err((failed(&mut live, FailureKind::Protocol { detail }), !ours));
                     },
                 }
             },
             Err(kind) => {
+                self.count(|stats| {
+                    match kind {
+                        FailureKind::Crashed { .. } => stats.crashes += 1,
+                        FailureKind::TimedOut { .. } => stats.timeouts += 1,
+                        _ => {},
+                    }
+                });
                 let early =
                     matches!(kind, FailureKind::Crashed { .. } | FailureKind::Protocol { .. });
                 return Err((failed(&mut live, kind), early));
             },
         };
         live.served += 1;
-        self.stats.answered += 1;
+        self.count(|stats| stats.answered += 1);
         self.live = Some(live);
         Ok((id, served, output))
     }
 
     /// Note something a worker did that is not blamed on an input.
     fn warn(&mut self, note: String) {
-        self.stats.between_requests += 1;
+        self.count(|stats| stats.between_requests += 1);
         eprintln!("ephyra: warning [worker_between_requests]: {note}");
         self.warnings.push(note);
     }
@@ -782,7 +886,9 @@ impl Worker {
         let mut child = command.spawn().map_err(|e| {
             spawn_failure(io::Error::new(e.kind(), format!("{}: {e}", program.display())))
         })?;
-        self.stats.spawns += 1;
+        self.count(|stats| stats.spawns += 1);
+        #[cfg(feature = "coverage-model")]
+        self.coverage.process_started();
         let pid = child.id();
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
@@ -894,9 +1000,10 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(offset, |h, &b| (h ^ u64::from(b)).wrapping_mul(prime))
 }
 
-/// The output of the reply `line` to request `id`, or what is wrong with it and whether
-/// the line is that request's (it has its id), not something written before.
-fn parse_reply(line: &[u8], id: u64) -> Result<Value, (String, bool)> {
+/// The output of the reply `line` to request `id`, with its `ephyra` key if it has one,
+/// or what is wrong with it and whether the line is that request's (it has its id), not
+/// something written before.
+fn parse_reply(line: &[u8], id: u64) -> Result<(Value, Option<Value>), (String, bool)> {
     let bad = |why: &str, ours: bool| (format!("{why}: {}", failure::excerpt(line)), ours);
     let Ok(Value::Object(mut reply)) = serde_json::from_slice::<Value>(line) else {
         return Err(bad("its reply is not a JSON object", false));
@@ -906,7 +1013,61 @@ fn parse_reply(line: &[u8], id: u64) -> Result<Value, (String, bool)> {
         Some(got) => return Err(bad(&format!("its reply has id {got}, not {id}"), false)),
         None => return Err(bad("its reply has no numeric id", false)),
     }
-    reply.remove("output").ok_or_else(|| bad("its reply has no output", true))
+    let output = reply.remove("output").ok_or_else(|| bad("its reply has no output", true))?;
+    Ok((output, reply.remove("ephyra")))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A worker's [`observer`](Worker::observer): its counts since the run started.
+struct StatsObserver {
+    stats: Arc<Mutex<WorkerStats>>,
+    base: Mutex<WorkerStats>,
+}
+
+impl crate::config::RunObserver for StatsObserver {
+    fn start_run(&self) {
+        *lock(&self.base) = *lock(&self.stats);
+    }
+
+    fn worker(&self) -> Option<crate::report::WorkerSummary> {
+        let (now, base) = (*lock(&self.stats), *lock(&self.base));
+        Some(crate::report::WorkerSummary::new(
+            now.spawns - base.spawns,
+            now.crashes - base.crashes,
+            now.timeouts - base.timeouts,
+        ))
+    }
+}
+
+/// The largest file the coverage grid shows the contents of.
+#[cfg(feature = "coverage-model")]
+const MAX_SOURCE: u64 = 2_000_000;
+
+/// The contents of `file`, a file named by the worker's coverage, when it lies below
+/// one of `roots` and the rules of [`WorkerSpec::source_roots`] allow reading it. A
+/// relative name is the worker's, from its working directory `cwd`.
+#[cfg(feature = "coverage-model")]
+fn read_source(roots: &[PathBuf], cwd: &Path, file: &str) -> Option<String> {
+    use std::path::Component;
+    let path = cwd.join(file);
+    roots.iter().find_map(|root| {
+        let below = path.strip_prefix(root).ok()?;
+        let names: Vec<&OsStr> = below
+            .components()
+            .map(|c| {
+                match c {
+                    Component::Normal(name) if !name.as_encoded_bytes().starts_with(b".") => {
+                        Some(name)
+                    },
+                    _ => None,
+                }
+            })
+            .collect::<Option<_>>()?;
+        String::from_utf8(sys::read_beneath(root, &names, MAX_SOURCE)?).ok()
+    })
 }
 
 /// The last bytes of a stream.
@@ -1271,6 +1432,53 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "coverage-model")]
+    #[test]
+    fn sources_are_read_below_the_roots_only() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, outside) = (tmp.path().join("root"), tmp.path().join("outside"));
+        for dir in [root.join("pkg"), root.join(".git"), outside.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(root.join("pkg/a.py"), "a = 1\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join(".git/config"), "x").unwrap();
+        std::fs::write(outside.join("b.py"), "b = 1\n").unwrap();
+        std::fs::write(root.join("big.py"), vec![b'#'; MAX_SOURCE as usize + 1]).unwrap();
+        std::fs::write(root.join("bytes.py"), [0xff, 0xfe]).unwrap();
+        symlink(outside.join("b.py"), root.join("link.py")).unwrap();
+        symlink(&outside, root.join("linkdir")).unwrap();
+        let fifo = std::process::Command::new("mkfifo").arg(root.join("fifo.py")).status();
+        assert!(fifo.unwrap().success());
+        let roots = [root.clone()];
+        let read = |cwd: &Path, file: &str| read_source(&roots, cwd, file);
+        assert_eq!(read(&root, "pkg/a.py").as_deref(), Some("a = 1\n"));
+        assert_eq!(read(&root.join("pkg"), "a.py").as_deref(), Some("a = 1\n"), "relative to cwd");
+        // `.` names the directory it is in; paths drop it.
+        assert_eq!(read(&root, "./pkg/./a.py").as_deref(), Some("a = 1\n"));
+        let absolute = root.join("pkg/a.py");
+        assert_eq!(read(&outside, absolute.to_str().unwrap()).as_deref(), Some("a = 1\n"));
+        let refused = [
+            (".env", "a dot file"),
+            (".git/config", "below a dot directory"),
+            ("pkg/../pkg/a.py", "a parent component"),
+            ("../outside/b.py", "outside the root"),
+            ("link.py", "a symlinked file"),
+            ("linkdir/b.py", "below a symlinked directory"),
+            ("fifo.py", "a FIFO (opening it would block)"),
+            ("big.py", "larger than the cap"),
+            ("bytes.py", "not UTF-8"),
+            ("pkg", "a directory"),
+            ("missing.py", "missing"),
+            ("", "empty"),
+        ];
+        for (file, why) in refused {
+            assert_eq!(read(&root, file), None, "{file}: {why}");
+        }
+        assert_eq!(read(&outside, "b.py"), None, "a cwd outside the roots");
+    }
+
     #[test]
     fn env_resolution_is_explicit() {
         let parent = || {
@@ -1319,7 +1527,11 @@ mod tests {
 
     #[test]
     fn replies_must_echo_the_id_and_carry_an_output() {
-        assert_eq!(parse_reply(br#"{"id":3,"output":[1]}"#, 3), Ok(serde_json::json!([1])));
+        assert_eq!(parse_reply(br#"{"id":3,"output":[1]}"#, 3), Ok((serde_json::json!([1]), None)));
+        assert_eq!(
+            parse_reply(br#"{"id":3,"output":1,"ephyra":{"cov":{}}}"#, 3),
+            Ok((serde_json::json!(1), Some(serde_json::json!({"cov": {}}))))
+        );
         let wrong = |line: &[u8], want: &str, ours: bool| {
             let (detail, got_ours) = parse_reply(line, 3).unwrap_err();
             assert!(detail.contains(want), "{detail}");

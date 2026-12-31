@@ -1,0 +1,13 @@
+diff --git a/crates/ephyra/src/coverage/wire.rs b/crates/ephyra/src/coverage/wire.rs
+index 6647846..52ea665 100644
+--- a/crates/ephyra/src/coverage/wire.rs
++++ b/crates/ephyra/src/coverage/wire.rs
+@@ -474,7 +474,7 @@ impl CoverageSource for WireCoverage {
+         let mut state = self.lock();
+         state.missing = None;
+         state.at = None;
+-        Delta::new(std::mem::take(&mut state.pending))
++        Delta::new(state.pending.clone())
+     }
+ 
+     fn end_case(&self) -> CaseCoverage {
