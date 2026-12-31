@@ -382,6 +382,14 @@ The worker reports coverage in the reply's `ephyra` key (format: `ephyra::covera
 in-process. The grid shows a file's text only below `source_roots`. Any other source:
 implement `ephyra::coverage::CoverageSource` and pass it to `Config::coverage_source`.
 
+A C, C++ or Rust worker built with LLVM coverage needs no code of ephyra's (feature
+`coverage` too): `WorkerSpec::new("./child").llvm_coverage("./child")` runs it in
+continuous mode and reads its own counters per input (`coverage source: llvm child
+(regions)`, with counts). Build it with `-C instrument-coverage -C
+llvm-args=-runtime-counter-relocation` (rustc) or `-fprofile-instr-generate
+-fcoverage-mapping -mllvm -runtime-counter-relocation` (clang). Raw profile versions 10
+and 11 (LLVM 19 to 23) are read; another is refused with a `coverage_source` warning.
+
 ## The `ephyra` command
 
 `cargo install ephyra-cli`.

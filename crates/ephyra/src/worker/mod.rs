@@ -273,6 +273,8 @@ pub struct WorkerSpec {
     max_message: usize,
     state_dir: Option<PathBuf>,
     source_roots: Vec<PathBuf>,
+    #[cfg(feature = "coverage")]
+    llvm_binary: Option<PathBuf>,
 }
 
 impl WorkerSpec {
@@ -295,6 +297,8 @@ impl WorkerSpec {
             max_message: 1 << 20,
             state_dir: Some(PathBuf::from(".ephyra/workers")),
             source_roots: Vec::new(),
+            #[cfg(feature = "coverage")]
+            llvm_binary: None,
         }
     }
 
@@ -380,6 +384,51 @@ impl WorkerSpec {
         self.source_roots.extend(roots.into_iter().map(Into::into));
         self
     }
+
+    /// Read the worker's coverage from its own LLVM counters, in continuous mode:
+    /// [`Worker::coverage_source`] then reports the regions each input ran, with
+    /// counts, and the worker runs no ephyra code. `binary` is the instrumented
+    /// program the worker runs (the program itself, or what it `exec`s, so the
+    /// process keeps its pid); its coverage mapping and names are read from it.
+    /// It is found as the program is: a relative path with a directory part
+    /// from the worker's [working directory](Self::cwd), a bare name on `PATH`.
+    /// Needs the `coverage` feature.
+    ///
+    /// Build the binary with `-C instrument-coverage -C
+    /// llvm-args=-runtime-counter-relocation` (rustc), or `-fprofile-instr-generate
+    /// -fcoverage-mapping -mllvm -runtime-counter-relocation` (clang; not tried by
+    /// ephyra's tests). Its raw profile must be version 10 (LLVM 19 to 22) or 11
+    /// (LLVM 23); another version is refused, with a warning in the report, and
+    /// every input's coverage is then missing.
+    ///
+    /// Each worker process writes its counters to `w-<pid>.profraw` in a fresh
+    /// directory under the system's temporary directory (`LLVM_PROFILE_FILE` is set
+    /// to it, over any value the [environment](Self::env) gives). A process's file
+    /// is deleted when the next process starts, and the directory when the
+    /// [`Worker`] is dropped. Only the counters of the functions the run selects
+    /// (`Config::coverage.filter`) are read for each input, so a narrow filter
+    /// keeps a large binary cheap.
+    ///
+    /// What a process runs before its first request is the run's, not an input's,
+    /// whenever it starts: each process's counters are read once it waits for its
+    /// first request. After a reply, the counters are read once the process is
+    /// blocked reading its next request (Linux's `/proc/<pid>/syscall` shows it),
+    /// so what it runs after the reply is the input's. A crashing input keeps what
+    /// it ran: the counters are in the file. What a request that the worker retries
+    /// on a fresh process ran on the first is the run's. Threads of the worker that
+    /// run between requests are credited to the run; a worker that forks shares its
+    /// counters with its children. A worker whose main thread waits for requests
+    /// other than in a read of its stdin or a poll (a JVM, a thread parked on a
+    /// futex) is never seen idle: the first two processes are each waited for up to
+    /// the startup timeout (at least 2 s, at most 10 minutes), then no process is
+    /// waited for, with a warning. A process is waited for to write its profile up to
+    /// the startup timeout (at most 60 s); once two in a row wrote none, 1 s only for
+    /// a process not yet running `binary` itself (a wrapper).
+    #[cfg(feature = "coverage")]
+    pub fn llvm_coverage(mut self, binary: impl Into<PathBuf>) -> Self {
+        self.llvm_binary = Some(binary.into());
+        self
+    }
 }
 
 /// Counts of what a [`Worker`] did.
@@ -425,6 +474,9 @@ pub struct Worker {
     /// [`coverage_source`](Worker::coverage_source).
     #[cfg(feature = "coverage-model")]
     coverage: Arc<crate::coverage::wire::WireCoverage>,
+    /// The worker's own LLVM counters, when the spec asked for them.
+    #[cfg(feature = "coverage")]
+    llvm: Option<Arc<crate::coverage::llvm_child::LlvmChild>>,
     warnings: Vec<String>,
     leftovers: Vec<Leftover>,
     /// For a state directory given relative, the working directory at spawn: the
@@ -485,6 +537,29 @@ impl Worker {
             spec.state_dir.as_deref().filter(|d| d.is_relative()).map(|_| here.clone());
         spec.cwd = Some(spec.cwd.map_or_else(|| here.clone(), |dir| here.join(dir)));
         spec.state_dir = spec.state_dir.map(|dir| here.join(dir));
+        #[cfg(feature = "coverage")]
+        let llvm = match spec.llvm_binary.as_mut() {
+            Some(binary) => {
+                *binary = find_binary(binary, spec.cwd.as_deref().unwrap_or(&here), &spec.env);
+                let source = crate::coverage::llvm_child::LlvmChild::new(
+                    binary.clone(),
+                    spec.startup_timeout,
+                )
+                .map_err(|error| {
+                    WorkerFailure {
+                        kind: FailureKind::Spawn(io::Error::new(
+                            error.kind(),
+                            format!("the directory for the worker's profiles: {error}"),
+                        )),
+                        request: 0,
+                        served: 0,
+                        stderr: Tail::default(),
+                    }
+                })?;
+                Some(Arc::new(source))
+            },
+            None => None,
+        };
         if let Some(dir) = &spec.state_dir
             && let Err(why) = leftover::prepare(dir, state_base.as_deref())
         {
@@ -522,6 +597,8 @@ impl Worker {
             stats: Arc::default(),
             #[cfg(feature = "coverage-model")]
             coverage: Arc::new(crate::coverage::wire::WireCoverage::new()),
+            #[cfg(feature = "coverage")]
+            llvm,
             warnings: Vec::new(),
             leftovers,
             state_base,
@@ -538,9 +615,22 @@ impl Worker {
     /// before the property's closure moves the worker. The format is the generic wire
     /// format of [`coverage::wire`](crate::coverage::wire); `ephyra worker-shim python`
     /// writes out a Python worker that speaks it.
+    ///
+    /// With [`WorkerSpec::llvm_coverage`], the source reads the worker's own LLVM
+    /// counters instead, and the `ephyra` key of its replies is ignored.
     #[cfg(feature = "coverage-model")]
     pub fn coverage_source(&self) -> crate::config::SourceHandle {
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            return crate::config::SourceHandle::new(Arc::clone(llvm) as _);
+        }
         crate::config::SourceHandle::new(Arc::clone(&self.coverage) as _)
+    }
+
+    /// The LLVM child source, for tests that look inside it.
+    #[cfg(all(test, feature = "coverage"))]
+    pub(crate) fn llvm_source(&self) -> Option<Arc<crate::coverage::llvm_child::LlvmChild>> {
+        self.llvm.clone()
     }
 
     /// An observer for [`Config::observer`](crate::Config::observer), so the report
@@ -574,6 +664,11 @@ impl Worker {
             .flatten()
             .collect();
         let cwd = self.spec.cwd.clone().unwrap_or_else(|| here.to_path_buf());
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            let (roots, cwd) = (roots.clone(), cwd.clone());
+            llvm.set_reader(Box::new(move |file| read_source(&roots, &cwd, file)));
+        }
         self.coverage.set_reader(Box::new(move |file| read_source(&roots, &cwd, file)));
     }
 
@@ -688,6 +783,10 @@ impl Worker {
             // The request goes once more to a fresh worker, and only a failure there is
             // blamed on it. A bad reply that carries this request's id is this request's.
             Err((first, true)) if first.served > 0 => {
+                #[cfg(feature = "coverage")]
+                if let Some(llvm) = &self.llvm {
+                    llvm.retrying();
+                }
                 let retried = self.attempt(input).map_err(|(failure, _)| failure);
                 let at = format!(
                     "with request {} in flight, after answering {} request{}",
@@ -746,6 +845,10 @@ impl Worker {
         let mut line = Vec::new();
         write_request(&mut line, id, input, limit);
         let served = live.served;
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            llvm.sending();
+        }
         let failed = |live: &mut Live, kind: FailureKind| {
             live.teardown();
             WorkerFailure { kind, request: id, served, stderr: live.tail.tail() }
@@ -754,6 +857,10 @@ impl Worker {
             Ok(reply) => {
                 match parse_reply(&reply, id) {
                     Ok((output, _ephyra)) => {
+                        #[cfg(feature = "coverage")]
+                        if let Some(llvm) = &self.llvm {
+                            llvm.replied();
+                        }
                         #[cfg(feature = "coverage-model")]
                         self.coverage.reply(_ephyra.as_ref());
                         output
@@ -883,10 +990,19 @@ impl Worker {
             command.current_dir(cwd);
         }
         sys::die_with_parent(&mut command);
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            llvm.starting();
+            command.env("LLVM_PROFILE_FILE", llvm.profile_pattern());
+        }
         let mut child = command.spawn().map_err(|e| {
             spawn_failure(io::Error::new(e.kind(), format!("{}: {e}", program.display())))
         })?;
         self.count(|stats| stats.spawns += 1);
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            llvm.started(child.id());
+        }
         #[cfg(feature = "coverage-model")]
         self.coverage.process_started();
         let pid = child.id();
@@ -937,7 +1053,38 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.stop();
+        #[cfg(feature = "coverage")]
+        if let Some(llvm) = &self.llvm {
+            llvm.stopped();
+        }
     }
+}
+
+/// The binary `WorkerSpec::llvm_coverage` names, found as the program is: a
+/// relative path with a directory part from the worker's working directory
+/// `cwd`, a bare name on the `PATH` the worker runs with (`/bin:/usr/bin`,
+/// what execvp searches, when its environment sets none), else in `cwd`.
+#[cfg(feature = "coverage")]
+fn find_binary(binary: &Path, cwd: &Path, env: &Env) -> PathBuf {
+    if binary.is_absolute() {
+        return binary.to_path_buf();
+    }
+    if binary.components().count() == 1 {
+        let path = env
+            .resolve(std::env::vars_os())
+            .into_iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| value)
+            // What execvp searches without one (glibc's default path).
+            .unwrap_or_else(|| "/bin:/usr/bin".into());
+        let mut found = std::env::split_paths(&path).map(|dir| cwd.join(dir).join(binary));
+        if let Some(found) =
+            found.find(|candidate| candidate.is_file() && sys::executable(candidate))
+        {
+            return found;
+        }
+    }
+    cwd.join(binary)
 }
 
 /// The request line: the input in canonical JSON, behind the id, seed and deadline.
@@ -1431,6 +1578,24 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    /// The LLVM binary is found as the program is: a bare name on the worker's
+    /// `PATH`, or on execvp's default path without one, as an executable only; a
+    /// relative path from the worker's directory.
+    #[cfg(feature = "coverage")]
+    #[test]
+    fn the_llvm_binary_is_found_as_the_program_is() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sh = find_binary(Path::new("sh"), tmp.path(), &Env::clear().remove(["PATH"]));
+        assert!(sh == Path::new("/bin/sh") || sh == Path::new("/usr/bin/sh"), "{sh:?}");
+        std::fs::write(tmp.path().join("tool"), "").unwrap();
+        let env = Env::clear().set("PATH", tmp.path().as_os_str());
+        assert_eq!(find_binary(Path::new("tool"), Path::new("/"), &env), Path::new("/tool"));
+        assert_eq!(
+            find_binary(Path::new("./bin/child"), tmp.path(), &env),
+            tmp.path().join("./bin/child")
+        );
+    }
 
     #[cfg(feature = "coverage-model")]
     #[test]

@@ -110,9 +110,9 @@ impl Tracker {
     }
 
     /// [`new`](Self::new) for a model that may grow (see [`grow`](Self::grow)):
-    /// a tracker even when nothing is selected yet. A model that grows has
-    /// no functions without code, so only the functions `model` has now
-    /// can be selected as such.
+    /// a tracker even when nothing is selected yet. The functions without
+    /// code that `model` has now are selected too; a model that has none yet
+    /// may gain them once as it grows (see [`select_absent`](Self::select_absent)).
     pub fn growing(
         model: &Model,
         filter: &str,
@@ -140,17 +140,28 @@ impl Tracker {
             growth: Series::default(),
         };
         tracker.grow(model, extra);
-        let filter = &tracker.filter;
+        tracker.select_absent(model, extra_absent);
+        tracker
+    }
+
+    /// Select the functions of `model` without code in the binary, plus
+    /// `extra_absent` (those owning target lines), unless some already are.
+    /// A source's model gains them when it is first built, and grows no
+    /// further in place once it has them.
+    pub fn select_absent(&mut self, model: &Model, extra_absent: &[usize]) {
+        if !self.absent.is_empty() {
+            return;
+        }
+        let filter = &self.filter;
         let wanted = |f: &Function| {
             if filter.is_empty() { !is_own(&f.path) } else { matches(&f.path, filter) }
         };
         let mut absent: Vec<usize> =
             model.absent_in(filter).into_iter().filter(|&i| wanted(model.function(i))).collect();
-        tracker.matched += absent.len();
+        self.matched += absent.len();
         // Targets select distinct functions from the same crate.
         absent.extend(extra_absent.iter().copied().filter(|&i| !wanted(model.function(i))));
-        tracker.absent = absent;
-        tracker
+        self.absent = absent;
     }
 
     /// Select among the functions `model` gained since the tracker last looked,

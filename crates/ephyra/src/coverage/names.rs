@@ -15,29 +15,49 @@ use std::{
 
 use super::mapping::uleb;
 
+/// The most bytes of names [`parse`] inflates, over all chunks: the names
+/// section of a binary or a profile need not be trusted.
+pub(crate) const MAX_NAMES: usize = 1 << 30;
+
 /// Parse the `__llvm_prf_names` blob: a sequence of chunks, each
 /// `uleb128 uncompressed_size, uleb128 compressed_size, bytes`, where a
 /// compressed size of zero means the bytes are plain and otherwise they are
-/// zlib-compressed. Names within a chunk are separated by `\x01`.
+/// zlib-compressed. Names within a chunk are separated by `\x01`. A chunk
+/// inflates to at most the size it declares, and all of them to at most
+/// [`MAX_NAMES`] bytes, counting what chunks that failed to inflate were let
+/// inflate; one that would inflate further gives no names.
 pub(crate) fn parse(blob: &[u8]) -> Vec<String> {
     let mut names = Vec::new();
     let mut pos = 0;
+    let mut budget = MAX_NAMES;
     while pos < blob.len() {
         let Ok((uncompressed, next)) = uleb(blob, pos) else { break };
         let Ok((compressed, next)) = uleb(blob, next) else { break };
+        let declared = usize::try_from(uncompressed).unwrap_or(usize::MAX);
         let (chunk, after) = if compressed == 0 {
-            let end = (next + uncompressed as usize).min(blob.len());
+            let end = next.saturating_add(declared).min(blob.len());
             (blob[next..end].to_vec(), end)
         } else {
-            let end = (next + compressed as usize).min(blob.len());
+            let packed = usize::try_from(compressed).unwrap_or(usize::MAX);
+            let end = next.saturating_add(packed).min(blob.len());
+            let limit = declared.min(budget);
+            // A chunk that fails to inflate is charged what it was let inflate.
             let inflated =
-                miniz_oxide::inflate::decompress_to_vec_zlib(&blob[next..end]).unwrap_or_default();
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&blob[next..end], limit)
+                    .unwrap_or_else(|_| {
+                        budget = budget.saturating_sub(limit);
+                        Vec::new()
+                    });
             (inflated, end)
         };
+        budget = budget.saturating_sub(chunk.len());
         for name in chunk.split(|b| *b == 1).filter(|n| !n.is_empty()) {
             names.push(String::from_utf8_lossy(name).into_owned());
         }
         pos = after;
+        if budget == 0 {
+            break;
+        }
     }
     names
 }
@@ -77,23 +97,61 @@ pub(crate) fn pretty(name: &str) -> String {
 /// impls, so that tells them apart. Two builds of one crate in a binary, such
 /// as the library with and without its tests, give the same text. `None`
 /// unless the name has v0 mangling, which instrumented Rust code has.
+///
+/// The names can be a worker binary's, so they are untrusted: a symbol longer
+/// than [`MAX_V0_SYMBOL`], nested deeper than [`MAX_V0_DEPTH`], or whose back
+/// references would have it read more than [`V0_FUEL`] bytes reads as `None`.
 pub(crate) fn definition(name: &str) -> Option<String> {
     let symbol = symbol(name).strip_prefix("_R").filter(|symbol| symbol.is_ascii())?;
+    if symbol.len() > MAX_V0_SYMBOL {
+        return None;
+    }
     let mut path = String::new();
-    V0 { symbol, at: 0 }.path(Some(&mut path))?;
+    let fuel = std::cell::Cell::new(V0_FUEL);
+    V0 { symbol, at: 0, depth: 0, fuel: &fuel }.path(Some(&mut path))?;
     Some(path)
 }
 
+/// The longest v0 symbol whose definition is read, in bytes.
+pub(crate) const MAX_V0_SYMBOL: usize = 1 << 20;
+/// The deepest nesting of v0 productions read, as rustc-demangle allows.
+pub(crate) const MAX_V0_DEPTH: usize = 500;
+/// The bytes a v0 symbol's reading may consume in all, back references
+/// included, so that following them stays linear in it.
+pub(crate) const V0_FUEL: usize = 4 * MAX_V0_SYMBOL;
+
 /// A reader of the v0 mangling (RFC 2603). Each method reads past one
-/// production of its grammar.
+/// production of its grammar, within the depth and the fuel left.
 struct V0<'a> {
     symbol: &'a str,
     at: usize,
+    depth: usize,
+    fuel: &'a std::cell::Cell<usize>,
 }
 
 impl<'a> V0<'a> {
+    /// Consume `bytes` of fuel; `None` once it runs out.
+    fn burn(&self, bytes: usize) -> Option<()> {
+        let left = self.fuel.get().checked_sub(bytes)?;
+        self.fuel.set(left);
+        Some(())
+    }
+
+    /// Read one production one level deeper.
+    fn deeper(&mut self, read: impl FnOnce(&mut Self) -> Option<()>) -> Option<()> {
+        if self.depth >= MAX_V0_DEPTH {
+            return None;
+        }
+        self.burn(1)?;
+        self.depth += 1;
+        let read = read(self);
+        self.depth -= 1;
+        read
+    }
+
     fn next(&mut self) -> Option<u8> {
         let byte = *self.symbol.as_bytes().get(self.at)?;
+        self.burn(1)?;
         self.at += 1;
         Some(byte)
     }
@@ -108,6 +166,7 @@ impl<'a> V0<'a> {
     fn number(&mut self) -> Option<&'a str> {
         let rest = self.symbol.get(self.at..)?;
         let end = rest.find('_')?;
+        self.burn(end + 1)?;
         self.at += end + 1;
         Some(&rest[..end])
     }
@@ -140,6 +199,7 @@ impl<'a> V0<'a> {
             }
         }
         let len: usize = self.symbol[start..self.at].parse().ok()?;
+        self.burn(len.saturating_add(self.at - start))?;
         if len > 0 {
             self.eat(b'_');
         }
@@ -158,7 +218,11 @@ impl<'a> V0<'a> {
     }
 
     /// The definition that the path leads to goes to `out`, if there is one.
-    fn path(&mut self, mut out: Option<&mut String>) -> Option<()> {
+    fn path(&mut self, out: Option<&mut String>) -> Option<()> {
+        self.deeper(|this| this.path_here(out))
+    }
+
+    fn path_here(&mut self, mut out: Option<&mut String>) -> Option<()> {
         let start = self.at;
         match self.next()? {
             b'C' => {
@@ -201,7 +265,11 @@ impl<'a> V0<'a> {
                 let target = self.number()?;
                 match out {
                     // Only what comes before can be referred to.
-                    Some(_) => V0 { symbol: &self.symbol[..start], at: base_62(target)? }.path(out),
+                    Some(_) => {
+                        let symbol = &self.symbol[..start];
+                        let at = base_62(target)?;
+                        V0 { symbol, at, depth: self.depth, fuel: self.fuel }.path(out)
+                    },
                     None => Some(()),
                 }
             },
@@ -235,6 +303,10 @@ impl<'a> V0<'a> {
     }
 
     fn ty(&mut self) -> Option<()> {
+        self.deeper(Self::ty_here)
+    }
+
+    fn ty_here(&mut self) -> Option<()> {
         let start = self.at;
         match self.next()? {
             b'a'..=b'z' => Some(()),
@@ -278,6 +350,10 @@ impl<'a> V0<'a> {
     }
 
     fn constant(&mut self) -> Option<()> {
+        self.deeper(Self::constant_here)
+    }
+
+    fn constant_here(&mut self) -> Option<()> {
         match self.next()? {
             b'p' => Some(()),
             b'R' | b'Q' => self.constant(),
@@ -1212,6 +1288,36 @@ mod tests {
         }
         // The encoded spelling of `café` is itself a valid, distinct identifier.
         assert_ne!(definition("_RNvC1au7caf_dma"), definition("_RNvC1a7caf_dma"));
+        // A worker binary's names are untrusted: deep nesting, length and back
+        // references are bounded.
+        let nested = |depth: usize| format!("_RINvC1a1f{}pE", "S".repeat(depth));
+        assert_eq!(definition(&nested(MAX_V0_DEPTH / 2)).as_deref(), Some("a::vf#"));
+        assert_eq!(definition(&nested(100_000)), None, "nested deeper than MAX_V0_DEPTH");
+        let long = format!("_RNvC1a{}{}", MAX_V0_SYMBOL, "x".repeat(MAX_V0_SYMBOL));
+        assert_eq!(definition(&long), None, "longer than MAX_V0_SYMBOL");
+        // Reading consumes fuel and stops when it runs out.
+        let fuel = std::cell::Cell::new(8);
+        let mut reader = V0 { symbol: "NvC1a1f", at: 0, depth: 0, fuel: &fuel };
+        assert_eq!(reader.path(Some(&mut String::new())), None, "out of fuel");
+        fuel.set(64);
+        let mut reader = V0 { symbol: "NvC1a1f", at: 0, depth: 0, fuel: &fuel };
+        assert_eq!(reader.path(Some(&mut String::new())), Some(()), "with fuel to spare");
+        // A back reference on the definition's path (a provided trait method: `Y`, the
+        // type, then the trait's path, `B4_` back to the crate `a`) is read again, on
+        // the same fuel: so following it costs what reading its target costs.
+        let burned = |symbol: &str, out: bool| {
+            let fuel = std::cell::Cell::new(V0_FUEL);
+            let mut path = String::new();
+            let mut reader = V0 { symbol, at: 0, depth: 0, fuel: &fuel };
+            reader.path(out.then_some(&mut path)).expect("a path");
+            (V0_FUEL - fuel.get(), path)
+        };
+        let symbol = "NvYNtC1a1TNtB4_2Tr1f";
+        let (followed, path) = burned(symbol, true);
+        assert_eq!(path, "a::tTr#::vf#");
+        let (skipped, _) = burned(symbol, false);
+        let (target, _) = burned("C1a", false);
+        assert!(followed >= skipped + target, "{followed} < {skipped} + {target}");
         for name in ["main", "_ZN3foo3barE", "_RNvB_3foo", "_RNvC1a", "_RN"] {
             assert_eq!(definition(name), None);
         }
@@ -1238,6 +1344,55 @@ mod tests {
         assert_eq!(names, vec!["main", "foo::bar"]);
         let map = by_ref(names);
         assert_eq!(map[&name_ref(b"main")], "main");
+    }
+
+    /// A chunk inflates to at most the size it declares: a few hundred bytes
+    /// that would inflate to megabytes give no names instead.
+    #[test]
+    fn a_chunk_inflates_no_further_than_its_declared_size() {
+        let bomb = vec![b'a'; 8 << 20];
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&bomb, 10);
+        assert!(compressed.len() < 64 << 10, "{} bytes", compressed.len());
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, 16);
+        put_uleb(&mut blob, compressed.len() as u64);
+        blob.extend_from_slice(&compressed);
+        let names = parse(&blob);
+        assert!(
+            names.iter().map(String::len).sum::<usize>() <= 16,
+            "{} bytes of names from a chunk declaring 16",
+            names.iter().map(String::len).sum::<usize>()
+        );
+        // A declared size too large to be one is no chunk either, not a panic.
+        let mut blob = Vec::new();
+        put_uleb(&mut blob, u64::MAX);
+        put_uleb(&mut blob, 0);
+        blob.extend_from_slice(b"main");
+        assert!(parse(&blob).len() <= 1);
+        // Chunks that fail to inflate are charged their limit: past the budget,
+        // no chunk is inflated at all.
+        let mut blob = Vec::new();
+        for _ in 0..3 {
+            put_uleb(&mut blob, (MAX_NAMES / 2) as u64);
+            put_uleb(&mut blob, compressed.len() as u64);
+            blob.extend_from_slice(&compressed[..compressed.len() - 4]);
+        }
+        put_uleb(&mut blob, 4);
+        put_uleb(&mut blob, 0);
+        blob.extend_from_slice(b"main");
+        assert!(parse(&blob).is_empty(), "the budget was spent by the failed chunks");
+    }
+
+    fn put_uleb(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                return;
+            }
+            out.push(byte | 0x80);
+        }
     }
 
     #[test]

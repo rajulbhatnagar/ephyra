@@ -40,6 +40,24 @@ All notable changes to `ephyra` are documented here. The format follows
   (Python 3.12 or later): per request, or with `EPHYRA_SHIM_COVERAGE=novelty`
   each line once per worker, near free but with no per-input counts or fault
   localization.
+- LLVM child coverage (features `worker` and `coverage`):
+  `WorkerSpec::llvm_coverage(binary)` runs a worker built with LLVM coverage in
+  continuous mode and reads its counters from the profile file each process
+  writes, only over the run's selection, so the worker runs no ephyra code:
+  regions, counts, targets, fault localization and the grid, with a crashing
+  input keeping what it ran. A process's counters are read once it is
+  blocked reading its next request (Linux's `/proc/<pid>/syscall`), so what
+  it runs after a reply is the input's, and its startup is the run's. Raw
+  profile versions 10 and 11 are read (LLVM 19 to 23); another is refused
+  with a warning, and every counter range is checked inside its section.
+  `CoverageSource::select` tells a source the counters a run reads.
+- The coverage mapping and profile names of a binary are read as untrusted:
+  a names chunk or filenames table inflates no further than its declared
+  size (names: at most 1 GiB in all), counts and sizes are checked against
+  the bytes they describe, file names take at most 256 MiB, a region spans
+  at most 2^20 lines (a function whose regions span more than 2^22 in all,
+  or past 2^27 for the binary, is left without regions), and a counter
+  expression evaluates each of its terms once (a cyclic one counts 0).
 
 ## [0.0.2] - 2026-12-25
 

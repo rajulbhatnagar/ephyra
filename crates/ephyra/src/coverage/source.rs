@@ -22,6 +22,8 @@
 //!   `begin_case` belongs to no input: `begin_case` returns it, and the run is
 //!   credited with it (its lines count as reached in the summary and the grid)
 //!   but no input is (no novelty, no target hit, no fault-localization row).
+//! - [`select`](CoverageSource::select) with the counters the run reads, when it
+//!   starts and whenever its selection grows.
 //! - [`end_run`](CoverageSource::end_run) once, when the run ends, for what
 //!   came after the last input.
 //! - [`model`](CoverageSource::model) whenever the runner wants to know
@@ -34,7 +36,10 @@
 //! is [`CaseCoverage::Missing`], not an empty delta: novelty, the targets, the
 //! grid and fault localization skip it, and the report counts it.
 
-use std::sync::Arc;
+use std::{
+    ops::Range,
+    sync::Arc,
+};
 
 use super::model::{
     Delta,
@@ -123,6 +128,14 @@ pub trait CoverageSource: Send + Sync {
 
     /// The input ended: what it hit, or why its coverage is missing.
     fn end_case(&self) -> CaseCoverage;
+
+    /// The counters the run reads, called when the run starts and whenever its
+    /// selection grows: deltas are used only inside `window`, so a source that
+    /// pays for every counter it reads (the files of an LLVM child) may read
+    /// only those. By default ignored.
+    fn select(&self, window: Range<usize>) {
+        let _ = window;
+    }
 
     /// The run ends: what was reported since the last input ended, as
     /// [`begin_case`](Self::begin_case) returns it. By default, `begin_case`.

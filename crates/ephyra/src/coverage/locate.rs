@@ -269,10 +269,11 @@ impl Spectrum {
             let Some(mapped) = model.mapped(self.entries[group.entries.start].function) else {
                 continue;
             };
+            let mut eval = mapped.evaluator(&values);
             for entry in &mut self.entries[group.entries.clone()] {
                 let region = &mapped.regions[entry.region];
                 let counter = if entry.false_arm { region.false_counter } else { region.counter };
-                let count = mapped.eval(counter, &values);
+                let count = eval.eval(counter);
                 if count == 0 {
                     continue;
                 }

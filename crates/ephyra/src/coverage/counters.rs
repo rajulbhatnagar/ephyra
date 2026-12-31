@@ -131,52 +131,7 @@ impl Functions {
     /// and not at all when any of them has a record. Each comes with the
     /// crate of its definition, which a filter selects by.
     pub(crate) fn absent(&self, mapping: &Mapping) -> Vec<Absent> {
-        let definition = |name_ref: u64| names::definition(self.names.get(&name_ref)?);
-        // A library and an integration test can have the same crate name.
-        // Compare file names because builds can remap the directory prefix.
-        let source = |name_ref, func_hash| {
-            let region = mapping.function(name_ref, func_hash)?.regions.first()?;
-            mapping.files[region.file].rsplit('/').next()
-        };
-        let mut recorded = HashSet::new();
-        let mut definitions: HashMap<_, HashSet<_>> = HashMap::new();
-        for &(name_ref, func_hash) in &self.keys {
-            recorded.insert(name_ref);
-            if let Some(path) = definition(name_ref) {
-                definitions.entry(source(name_ref, func_hash)).or_default().insert(path);
-            }
-        }
-        // If a record has no source mapping, match by definition alone.
-        let unmapped = definitions.get(&None);
-        let mut absent = BTreeMap::new();
-        for (name_ref, func_hash) in mapping.keys().filter(|(r, _)| !recorded.contains(r)) {
-            let Some(path) = definition(name_ref) else { continue };
-            let file = source(name_ref, func_hash);
-            if unmapped.is_some_and(|set| set.contains(&path))
-                || definitions.get(&file).is_some_and(|set| set.contains(&path))
-            {
-                continue;
-            }
-            // A Rust symbol: no other function's name decides how it reads.
-            let symbol = self.names[&name_ref].clone();
-            let readable = names::readable_rust(&symbol);
-            let krate = path.split("::").next().unwrap_or_default().to_string();
-            let function = Function {
-                name: readable.name,
-                symbol,
-                base: readable.base,
-                path: readable.path,
-                key: Some((name_ref, func_hash)),
-                counters: 0..0,
-            };
-            let candidate = Absent { function, key: (name_ref, func_hash), krate };
-            let shortest = absent.entry((path, file)).or_insert_with(|| candidate.clone());
-            let (name, least) = (&candidate.function.name, &shortest.function.name);
-            if (name.len(), name) < (least.len(), least) {
-                *shortest = candidate;
-            }
-        }
-        absent.into_values().collect()
+        absent(&self.names, &self.keys, mapping)
     }
 
     /// Functions whose demangled name starts with `prefix` (a crate name,
@@ -198,6 +153,63 @@ impl Functions {
     pub(crate) fn keys(&self) -> &[(u64, u64)] {
         &self.keys
     }
+}
+
+/// The functions `mapping` maps that have no record among `keys`, named
+/// from `by_ref` (the names section by name hash): see
+/// [`Functions::absent`]. Only Rust functions are read, by the definition
+/// their v0 symbols name.
+pub(crate) fn absent(
+    by_ref: &HashMap<u64, String>,
+    keys: &[(u64, u64)],
+    mapping: &Mapping,
+) -> Vec<Absent> {
+    let definition = |name_ref: u64| names::definition(by_ref.get(&name_ref)?);
+    // A library and an integration test can have the same crate name.
+    // Compare file names because builds can remap the directory prefix.
+    let source = |name_ref, func_hash| {
+        let region = mapping.function(name_ref, func_hash)?.regions.first()?;
+        mapping.files[region.file].rsplit('/').next()
+    };
+    let mut recorded = HashSet::new();
+    let mut definitions: HashMap<_, HashSet<_>> = HashMap::new();
+    for &(name_ref, func_hash) in keys {
+        recorded.insert(name_ref);
+        if let Some(path) = definition(name_ref) {
+            definitions.entry(source(name_ref, func_hash)).or_default().insert(path);
+        }
+    }
+    // If a record has no source mapping, match by definition alone.
+    let unmapped = definitions.get(&None);
+    let mut absent = BTreeMap::new();
+    for (name_ref, func_hash) in mapping.keys().filter(|(r, _)| !recorded.contains(r)) {
+        let Some(path) = definition(name_ref) else { continue };
+        let file = source(name_ref, func_hash);
+        if unmapped.is_some_and(|set| set.contains(&path))
+            || definitions.get(&file).is_some_and(|set| set.contains(&path))
+        {
+            continue;
+        }
+        // A Rust symbol: no other function's name decides how it reads.
+        let symbol = by_ref[&name_ref].clone();
+        let readable = names::readable_rust(&symbol);
+        let krate = path.split("::").next().unwrap_or_default().to_string();
+        let function = Function {
+            name: readable.name,
+            symbol,
+            base: readable.base,
+            path: readable.path,
+            key: Some((name_ref, func_hash)),
+            counters: 0..0,
+        };
+        let candidate = Absent { function, key: (name_ref, func_hash), krate };
+        let shortest = absent.entry((path, file)).or_insert_with(|| candidate.clone());
+        let (name, least) = (&candidate.function.name, &shortest.function.name);
+        if (name.len(), name) < (least.len(), least) {
+            *shortest = candidate;
+        }
+    }
+    absent.into_values().collect()
 }
 
 /// The profile's records, each with its key, and the names section by name

@@ -103,21 +103,28 @@ impl CoverageState {
         }
         let from = old.functions().len();
         // Functions without code follow those with code in a model's
-        // indices, so only a model without them can grow in place.
+        // indices, so only a model without them can grow in place; it may
+        // gain them as it grows (an LLVM child's, when first built).
         let grew = new.functions().len() >= from
             && new.functions()[..from] == *old.functions()
-            && old.absent_in("").is_empty()
-            && new.absent_in("").is_empty();
+            && old.absent_in("").is_empty();
         if !grew {
             self.regrown = true;
             return;
         }
-        let target_fns = self.targets.as_mut().map(|t| t.grow(&new, from)).unwrap_or_default();
+        let source = source.clone();
+        let (target_fns, target_absent) = self
+            .targets
+            .as_mut()
+            .map(|t| (t.grow(&new, from), t.gain_absent(&new)))
+            .unwrap_or_default();
         if let Some(tracker) = self.tracker.as_mut() {
             let added = tracker.grow(&new, &target_fns);
+            tracker.select_absent(&new, &target_absent);
             if let Some(spectrum) = self.spectrum.as_mut() {
                 spectrum.extend(&new, &added);
             }
+            source.0.select(tracker.window().clone());
         }
         self.model = Some(new);
     }
@@ -446,6 +453,7 @@ where
         if self.config.locate.enabled {
             coverage.spectrum = crate::coverage::locate::Spectrum::new(&model, tracker.selected());
         }
+        source.0.select(tracker.window().clone());
         coverage.tracker = Some(tracker);
         coverage.model = Some(model);
         coverage.source = Some(source);

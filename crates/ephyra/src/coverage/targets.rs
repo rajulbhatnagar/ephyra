@@ -55,6 +55,8 @@ pub(crate) struct Targets {
     /// Functions without code in the binary that own target lines, as
     /// indices of the model (see [`Model::function`]).
     absent: Vec<usize>,
+    /// The normalized coverage filter, whose crate those are of.
+    filter: String,
 }
 
 impl Targets {
@@ -81,20 +83,35 @@ impl Targets {
                 }
             })
             .collect();
-        let mut targets = Targets { states, by_function: BTreeMap::new(), absent: Vec::new() };
+        let mut targets = Targets {
+            states,
+            by_function: BTreeMap::new(),
+            absent: Vec::new(),
+            filter: filter.to_string(),
+        };
         targets.grow(model, 0);
-        targets.absent = targets.owners_without_code(model, filter);
+        targets.gain_absent(model);
         Some(targets)
     }
 
+    /// The functions of `model` without code in the binary that own target
+    /// lines, found once it has any: a source's model gains them when it is
+    /// first built, and grows no further in place once it has them.
+    pub fn gain_absent(&mut self, model: &Model) -> Vec<usize> {
+        if self.absent.is_empty() {
+            self.absent = self.owners_without_code(model);
+        }
+        self.absent.clone()
+    }
+
     /// The functions of `model` without code in the binary, of the crate of
-    /// the normalized `filter`, that own target lines; each target names
-    /// them after its functions with code. A model that grows has none.
-    fn owners_without_code(&mut self, model: &Model, filter: &str) -> Vec<usize> {
+    /// the filter, that own target lines; each target names them after its
+    /// functions with code.
+    fn owners_without_code(&mut self, model: &Model) -> Vec<usize> {
         let Some(mapping) = model.map() else {
             return Vec::new();
         };
-        let absent_in_crate = model.absent_in(filter);
+        let absent_in_crate = model.absent_in(&self.filter);
         let mut owners = BTreeSet::new();
         for state in &mut self.states {
             let target = &state.outcome.target;

@@ -1,0 +1,13 @@
+diff --git a/crates/ephyra/src/coverage/profraw.rs b/crates/ephyra/src/coverage/profraw.rs
+index 5261b4d..f87d26f 100644
+--- a/crates/ephyra/src/coverage/profraw.rs
++++ b/crates/ephyra/src/coverage/profraw.rs
+@@ -149,7 +149,7 @@ pub(crate) fn header(bytes: &[u8], file_len: u64) -> Result<Header, Unread> {
+     }
+     let version_word = word(bytes, 1);
+     let number = version_word & 0xffff_ffff;
+-    let Some(layout) = VERSIONS.iter().find(|l| l.version == number).copied() else {
++    let Some(layout) = VERSIONS[..1].iter().find(|l| l.version == number).copied() else {
+         let known: Vec<String> =
+             VERSIONS.iter().map(|l| format!("{} ({})", l.version, l.llvm)).collect();
+         return Err(Unread::Refused(format!(
