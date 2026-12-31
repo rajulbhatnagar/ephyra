@@ -1,14 +1,12 @@
 diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
-index f4c5384..9566739 100644
 --- a/crates/ephyra-cli/src/serve.rs
 +++ b/crates/ephyra-cli/src/serve.rs
-@@ -431,7 +431,8 @@ fn read_request(reader: &mut BufReader<TcpStream>, port: u16) -> io::Result<Opti
-         } else if let Some(value) = lower.strip_prefix("origin:") {
-             let authority = value.trim().strip_prefix("http://");
-             origin_allowed = Some(
--                origin_allowed.is_none() && authority.is_some_and(|a| is_this_server(a, port)),
-+                origin_allowed.is_none()
-+                    && authority.is_some_and(|a| a.starts_with("127.0.0.1:") || a.starts_with("localhost:")),
-             );
-         }
-     }
+@@ -466,7 +466,7 @@
+         // loopback name can be another process (`localhost` may resolve to
+         // `[::1]`, where another server can hold the same port).
+         origin_allowed: origin.is_none_or(|authority| {
+-            authority.is_some_and(|a| is_this_server(&a, port) && same_authority(&a, &host))
++            authority.is_some_and(|a| a.starts_with("127.0.0.1:") || a.starts_with("localhost:"))
+         }),
+         body,
+     }))

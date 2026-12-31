@@ -29,9 +29,12 @@ By default, `ephyra test`, `check`, and runs from `visualize` add `-C instrument
 latest reports, targets, discovered tests) that discovers and runs any
 property or test on request with `cargo` on an instrumented build, streams the
 output, and refreshes the pages as they are written; served grid pages gain
-"Run" and "Add to targets.jsonl" buttons. The server answers only requests for
-`127.0.0.1` or `localhost` with its own port, so a forwarded port must keep
-its number.
+"Run" and "Add to targets.jsonl" buttons. The server listens on `127.0.0.1`
+only and answers only requests for `127.0.0.1` or `localhost` with its own
+port, so a forwarded port must keep its number (for example
+`ssh -L 7878:127.0.0.1:7878 host`). It accepts changes (runs, targets) only
+from the page at the address the request is sent to, or from clients that
+send no `Origin`.
 
 ## Generators and strategies
 

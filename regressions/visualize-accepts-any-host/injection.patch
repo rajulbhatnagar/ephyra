@@ -1,0 +1,21 @@
+diff --git a/crates/ephyra-cli/src/serve.rs b/crates/ephyra-cli/src/serve.rs
+--- a/crates/ephyra-cli/src/serve.rs
++++ b/crates/ephyra-cli/src/serve.rs
+@@ -466,7 +466,7 @@
+         // loopback name can be another process (`localhost` may resolve to
+         // `[::1]`, where another server can hold the same port).
+         origin_allowed: origin.is_none_or(|authority| {
+-            authority.is_some_and(|a| is_this_server(&a, port) && same_authority(&a, &host))
++            authority.is_some_and(|a| a.starts_with("127.0.0.1:") || a.starts_with("localhost:"))
+         }),
+         body,
+     }))
+@@ -521,7 +521,7 @@
+     let Some(request) = read_request(&mut reader, port)? else {
+         return Ok(());
+     };
+-    if !request.host_allowed {
++    if false && !request.host_allowed {
+         let refusal =
+             format!("only http://127.0.0.1:{port}/ and http://localhost:{port}/ are served");
+         return respond(&mut stream, 403, "text/plain", refusal.as_bytes());
