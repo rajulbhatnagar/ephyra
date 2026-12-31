@@ -390,6 +390,15 @@ llvm-args=-runtime-counter-relocation` (rustc) or `-fprofile-instr-generate
 -fcoverage-mapping -mllvm -runtime-counter-relocation` (clang). Raw profile versions 10
 and 11 (LLVM 19 to 23) are read; another is refused with a `coverage_source` warning.
 
+`WorkerSpec::node("harness.js")` drives a Node module (CommonJS or ESM) whose exported
+function (`module.exports`, `default` or `handle`) takes each input; a throw becomes the
+output `{"exception","message"}`. Its `coverage_source()` reports each request's lines
+with block counts (`coverage source: node (block counts)`), from V8's precise coverage
+taken over the DevTools protocol through the worker's stdio: no port is opened. Covered:
+`file:` scripts outside `node_modules`, functions named by their path below the worker's
+working directory; what runs outside a request (a module body at load, a timer between
+requests) is no input's. The worker refuses to start when the inspector listens on a port.
+
 A JVM under the JaCoCo agent (jars supplied by the user): `ephyra worker-shim java` writes
 `EphyraWorker.java` and `MapGen.java`; compile them onto the classpath (`MapGen` with JaCoCo
 core and ASM), and spawn

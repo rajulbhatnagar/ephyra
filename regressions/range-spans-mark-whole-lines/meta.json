@@ -1,0 +1,24 @@
+{
+ "id": "range-spans-mark-whole-lines",
+ "title": "A Node worker's V8 block that starts in the middle of a line gives its count to the whole line",
+ "class": "report-coverage-source",
+ "symptom": "wrong-result",
+ "issue": null,
+ "cause": "a V8 range was taken to mark every line it spans, from the start of the line it starts on, instead of only the lines whose first non-blank character it contains, so an untaken `if (x) { return 1; }` read its `if` line as never run",
+ "reported_by": "(injected, never shipped; the multi-language RFC's s4b spike made it first)",
+ "fixed_by": "never shipped",
+ "oracles": [
+  {
+   "target": "lib",
+   "features": "coverage-model",
+   "name": "coverage::v8::tests::lines_read_the_innermost_range_at_their_first_character"
+  }
+ ],
+ "regression": [
+  {
+   "target": "lib",
+   "features": "coverage-model",
+   "name": "coverage::v8::tests::a_block_inside_a_line_does_not_mark_it"
+  }
+ ]
+}
