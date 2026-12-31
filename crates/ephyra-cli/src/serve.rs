@@ -113,6 +113,11 @@ pub struct Options {
     pub cargo_args: Vec<String>,
     /// Add `-C instrument-coverage` to Cargo's rustc flags. Defaults to true.
     pub instrument: bool,
+    /// Flags added to Cargo's rustc flags for runs, e.g. the link arguments
+    /// of C or C++ linked into the test binary. They follow the flags Cargo
+    /// would use (resolved as for [`instrument`](Self::instrument)), and
+    /// `-C instrument-coverage` follows them.
+    pub rustflags: Vec<String>,
     /// `CARGO_TARGET_DIR` for runs. Default: the environment's, else
     /// `target/cov`, so instrumented builds do not evict the normal ones.
     pub target_dir: Option<PathBuf>,
@@ -129,6 +134,7 @@ impl Default for Options {
             port: 7878,
             cargo_args: Vec::new(),
             instrument: true,
+            rustflags: Vec::new(),
             target_dir: None,
             cargo: PathBuf::from("cargo"),
             environment: Vec::new(),
@@ -737,7 +743,7 @@ pub(crate) fn run_env(options: &Options, say: &dyn Fn(String)) -> Vec<(String, S
         absolute(&options.resolved_target_dir(), &cwd).display().to_string(),
     ));
     env.extend(options.environment.iter().cloned());
-    if options.instrument
+    if (options.instrument || !options.rustflags.is_empty())
         && let Some(variable) = instrumented_rustflags(options, &dir, say)
     {
         env.retain(|(name, _)| *name != variable.0);
@@ -746,7 +752,8 @@ pub(crate) fn run_env(options: &Options, say: &dyn Fn(String)) -> Vec<(String, S
     env
 }
 
-/// Preserve Cargo's flag precedence when adding instrumentation.
+/// Preserve Cargo's flag precedence when adding instrumentation and the
+/// flags of [`Options::rustflags`].
 fn instrumented_rustflags(
     options: &Options,
     dir: &Path,
@@ -767,14 +774,20 @@ fn instrumented_rustflags(
     };
     let Some(mut flags) = flags else {
         // Setting either variable here would hide configured flags and could skip tests.
-        say("warning: could not resolve Cargo's rustflags. \
-             Running without adding coverage instrumentation."
-            .into());
+        let added = match (options.instrument, options.rustflags.is_empty()) {
+            (true, true) => "coverage instrumentation",
+            (true, false) => "coverage instrumentation or the flags of --rustflags",
+            (false, _) => "the flags of --rustflags",
+        };
+        say(format!(
+            "warning: could not resolve Cargo's rustflags. Running without adding {added}."
+        ));
         return None;
     };
+    flags.extend(options.rustflags.iter().cloned());
     // The last setting wins, even if an earlier flag disabled coverage.
     let coverage = ["-C", "instrument-coverage"].map(String::from);
-    if !flags.ends_with(&coverage) {
+    if options.instrument && !flags.ends_with(&coverage) {
         flags.extend(coverage);
     }
     // Cargo splits `RUSTFLAGS` at spaces and ignores it if the encoded variable is set.
@@ -2201,6 +2214,42 @@ mod tests {
             let expected: Vec<&String> = tests.iter().filter(|t| **t == test).collect();
             assert_eq!(listed.iter().collect::<Vec<_>>(), expected, "{context}: the harness ran");
         }
+    }
+
+    #[test]
+    fn rustflags_follow_the_flags_cargo_uses() {
+        let flags = |instrument: bool, exported: &[(&str, &str)], extra: &[&str]| {
+            let options = Options {
+                instrument,
+                rustflags: extra.iter().map(|f| f.to_string()).collect(),
+                // Exported flags: cargo is not asked for its own.
+                environment: exported.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                ..Options::default()
+            };
+            let env = run_env(&options, &|_| ());
+            let rustflags =
+                |name: &str| env.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+            (rustflags("RUSTFLAGS"), rustflags("CARGO_ENCODED_RUSTFLAGS"))
+        };
+        let link = ["-C", "link-arg=-fprofile-instr-generate"];
+        let some = |v: &str| Some(v.to_string());
+        // Nothing to add: the exported flags stay as they are.
+        assert_eq!(flags(false, &[("RUSTFLAGS", "-D warnings")], &[]), (some("-D warnings"), None));
+        assert_eq!(flags(true, &[("RUSTFLAGS", "")], &[]), (some("-C instrument-coverage"), None));
+        // The flags of --rustflags follow Cargo's and come before coverage, so
+        // the last setting still turns it on.
+        assert_eq!(
+            flags(true, &[("RUSTFLAGS", "-D warnings")], &link),
+            (some("-D warnings -C link-arg=-fprofile-instr-generate -C instrument-coverage"), None)
+        );
+        assert_eq!(
+            flags(false, &[("RUSTFLAGS", "-D warnings")], &link),
+            (some("-D warnings -C link-arg=-fprofile-instr-generate"), None)
+        );
+        // Encoded flags stay encoded, and take precedence over RUSTFLAGS.
+        let encoded = [("CARGO_ENCODED_RUSTFLAGS", "--cfg\x1fa b"), ("RUSTFLAGS", "-D warnings")];
+        let joined = "--cfg\x1fa b\x1f-C\x1flink-arg=-fprofile-instr-generate";
+        assert_eq!(flags(false, &encoded, &link), (some("-D warnings"), some(joined)));
     }
 
     #[test]

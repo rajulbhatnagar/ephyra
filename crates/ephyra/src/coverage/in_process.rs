@@ -36,9 +36,9 @@ pub(crate) fn available() -> bool {
 /// The `coverage_unavailable` warning, for a run that asked for coverage
 /// when [`available`] is false.
 #[cfg(feature = "coverage")]
-pub(crate) const UNAVAILABLE: &str = "coverage was requested but this binary is not instrumented; build with RUSTFLAGS=\"-C instrument-coverage\"";
+pub(crate) const UNAVAILABLE: &str = "coverage was requested but this binary is not instrumented; build with RUSTFLAGS=\"-C instrument-coverage\" (for C or C++ linked into the test binary, see docs/recipes/cpp.md in the ephyra repository)";
 #[cfg(not(feature = "coverage"))]
-pub(crate) const UNAVAILABLE: &str = "coverage was requested but ephyra was built without its `coverage` feature, which reads this binary's own counters; enable it and build with RUSTFLAGS=\"-C instrument-coverage\"";
+pub(crate) const UNAVAILABLE: &str = "coverage was requested but ephyra was built without its `coverage` feature, which reads this binary's own counters; enable it and build with RUSTFLAGS=\"-C instrument-coverage\" (for C or C++ linked into the test binary, see docs/recipes/cpp.md in the ephyra repository)";
 
 static HELD: Mutex<bool> = Mutex::new(false);
 static FREED: Condvar = Condvar::new();

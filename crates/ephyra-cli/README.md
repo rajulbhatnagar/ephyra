@@ -16,12 +16,14 @@ ephyra visualize
 pages, targets and profraw images into `.ephyra` and uses an isolated
 instrumented Cargo target directory. Saved failures (regressions) stay where
 `cargo test` keeps them, by default in `.ephyra/regressions` of each package.
-Pass `--no-instrument` for the ordinary build, `--dir` to choose another
+Pass `--no-instrument` for the ordinary build, `--rustflags FLAGS` to add
+flags to every run's rustc flags (C or C++ linked into the test binary needs
+its link arguments there: `docs/recipes/cpp.md`), `--dir` to choose another
 artifact root, or `--` before test harness arguments.
 
 Earlier CLI versions saved failures in `<artifact root>/regressions`. The CLI leaves those files in place. If a package now uses a different directory, merge its entries into the matching JSONL files there. Keep the originals until you verify replay. To keep using a shared directory, export its absolute path as `EPHYRA_REGRESSIONS_DIR`.
 
-By default, `ephyra test`, `check`, and runs from `visualize` add `-C instrument-coverage` to Cargo's rustc flags. If neither `CARGO_ENCODED_RUSTFLAGS` nor `RUSTFLAGS` is set, Ephyra runs `cargo check` on a small package in the artifact directory to read the configured flags. If this fails or the requested targets use different flags, Ephyra warns and runs with Cargo's flags without adding instrumentation. To enable coverage in that case, add the coverage flag to the configuration that Cargo uses.
+By default, `ephyra test`, `check`, and runs from `visualize` add `-C instrument-coverage` to Cargo's rustc flags. If neither `CARGO_ENCODED_RUSTFLAGS` nor `RUSTFLAGS` is set, Ephyra runs `cargo check` on a small package in the artifact directory to read the configured flags. If this fails or the requested targets use different flags, Ephyra warns and runs with Cargo's flags without adding instrumentation. To enable coverage in that case, add the coverage flag to the configuration that Cargo uses. The flags of `--rustflags` are added the same way, after Cargo's own and before the coverage flag, and are left out with it when Cargo's flags cannot be resolved.
 
 `ephyra visualize` opens a local page over the artifact root (grid pages,
 latest reports, targets, discovered tests) that discovers and runs any

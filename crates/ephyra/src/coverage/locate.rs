@@ -308,7 +308,10 @@ impl Spectrum {
             let overlaps = panic.is_some_and(|(panic_file, line)| {
                 same_file(file, panic_file) && region.start_line <= line && line <= region.end_line
             });
-            match groups.get_mut(&(file, function.name.as_str())) {
+            // Grouped by how the function reads before disambiguation: the
+            // instances of a generic function, or a C++ constructor's
+            // variants, share their source and are one suspect.
+            match groups.get_mut(&(file, function.base.as_str())) {
                 Some(g) => {
                     g.start_line = g.start_line.min(region.start_line);
                     g.end_line = g.end_line.max(region.end_line);
@@ -326,11 +329,11 @@ impl Spectrum {
                 },
                 None => {
                     groups.insert(
-                        (file, &function.name),
+                        (file, &function.base),
                         Suspect {
                             rank: 0,
                             file: file.to_string(),
-                            function: function.name.clone(),
+                            function: function.base.clone(),
                             start_line: region.start_line,
                             end_line: region.end_line,
                             ef,

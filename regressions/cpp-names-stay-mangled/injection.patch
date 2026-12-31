@@ -1,0 +1,28 @@
+diff --git a/crates/ephyra/src/coverage/names.rs b/crates/ephyra/src/coverage/names.rs
+--- a/crates/ephyra/src/coverage/names.rs
++++ b/crates/ephyra/src/coverage/names.rs
+@@ -188,22 +188,12 @@ const MAX_VARIANT_GROUP: usize = 16;
+ /// carry a `<file>:` prefix before the mangled symbol. `rustc_demangle`
+ /// reads it first; when it does not accept it and it is an Itanium symbol
+ /// (`_Z…`), `cpp_demangle` does; otherwise the name stays as it is.
+-fn readable(profile_name: &str, cpp: bool) -> Readable {
+-    let (file, symbol) = split_file(profile_name);
++fn readable(profile_name: &str, _cpp: bool) -> Readable {
++    let (_, symbol) = split_file(profile_name);
+     if let Ok(rust) = rustc_demangle::try_demangle(symbol) {
+         let shown = format!("{rust:#}");
+         return Readable { name: shown.clone(), base: shown.clone(), path: shown };
+     }
+-    if cpp
+-        && symbol.starts_with("_Z")
+-        && let Some((shown, path)) = itanium(symbol)
+-    {
+-        let shown = match file {
+-            Some(file) => format!("{file}: {shown}"),
+-            None => shown,
+-        };
+-        return Readable { name: shown.clone(), base: shown, path };
+-    }
+     let name = profile_name.to_string();
+     Readable { name: name.clone(), base: name.clone(), path: name }
+ }

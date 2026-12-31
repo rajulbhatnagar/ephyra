@@ -290,7 +290,7 @@ Generator changes are judged in `../coverage` with `cargo run --release
 distinct ada counters reached by running a fixed seed set through all five
 generators, with a fresh-seed re-score on a disjoint range to catch
 overfitting, and a by-area breakdown. `EA_GAPS=N` lists the N functions
-missing the most counters (mangled; pipe through `c++filt`). A change is
+missing the most counters, by their demangled names. A change is
 kept only if both the score and the fresh score rise; rounds are logged in
 `results.tsv` (ignored). The first rounds took the score from 4023 to 4184
 of 4912 counters (2500 seeds): kept a clean-HTTP fast-path shape, tokenizer

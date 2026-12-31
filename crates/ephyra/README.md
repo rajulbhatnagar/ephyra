@@ -302,8 +302,10 @@ The full list is in the `config` module documentation.
   the search steers toward, and a coverage grid page per property.
   Implies `json`.
 - `coverage-force`: assume the build is instrumented when the build script
-  cannot see the flag (profile rustflags, `cargo rustc -- …`). An
-  uninstrumented binary then fails to link, by design.
+  cannot see the flag (profile rustflags, `cargo rustc -- …`), and the
+  switch for C or C++ instrumented by clang and linked into the test binary
+  (see `docs/recipes/cpp.md` in the repository). An uninstrumented binary
+  then fails to link, by design.
 - `worker` (Linux): `ephyra::worker`, a driver for a long-lived worker
   process spoken to in JSON lines, so a property can test a program in
   another language. Implies `json`.

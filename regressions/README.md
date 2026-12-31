@@ -94,6 +94,7 @@ touched and uncommitted changes are tested as they are. It builds in
 | [`test-ignores-saved-failures`](test-ignores-saved-failures) | | cli-run | Bruno Volpato | Bruno Volpato (#88) |
 | [`test-hides-configured-rustflags`](test-hides-configured-rustflags) | | cli-run | Bruno Volpato | Bruno Volpato (#89) |
 | [`test-encoded-rustflags-drop-coverage`](test-encoded-rustflags-drop-coverage) | | cli-run | Bruno Volpato | Bruno Volpato (#89) |
+| [`cpp-names-stay-mangled`](cpp-names-stay-mangled) | | report-function-names | (multi-language RFC spike) | Rajul Bhatnagar |
 
 These properties catch the injected bugs.
 
@@ -147,6 +148,7 @@ These properties catch the injected bugs.
   one. Its domain is a few knobs of a few values, and each case builds real packages, so its
   cases are enumerated rather than drawn: a pairwise covering array (29 cases), in which no
   value hides another knob's effect.
+- [`profile_names_read_demangled_and_distinct`](../crates/ephyra/src/coverage/names.rs) catches `cpp-names-stay-mangled`: over generated Itanium, Rust, C, corrupt and pathological profile names (and the host's libstdc++ symbols, when there is one), names never panic, C++ reads demangled with its file kept, a symbol no demangler accepts comes back unchanged, and distinct functions read distinctly.
 - [`passing_output_follows_harness_flags`](../crates/ephyra/tests/passing_report.rs) catches `silent-passing-report`: in every capture mode of the Rust test harness, a passing test shows its report on request and its warnings always.
 
 ## An entry
@@ -161,7 +163,7 @@ These properties catch the injected bugs.
 |---|---|
 | `id` | the directory's name: what went wrong, in a few words |
 | `title` | one line, as an issue title |
-| `class` | the contract the bug breaks, shared by its siblings: `generator-domain`, `generator-spread`, `shrink-support`, `shrink-progress`, `shrink-termination`, `replay-isolation`, `replay-fidelity`, `replay-durability`, `verdict-return-value`, `verdict-evidence`, `verdict-discard`, `verdict-termination`, `verdict-time`, `report-message`, `report-failure-kept`, `report-replay`, `report-counterexample`, `report-survives`, `report-histogram`, `report-visibility`, `coverage-counts`, `coverage-reach`, `cli-index`, `macro-hygiene`, `visualize-run`, `visualize-origin`, `cli-run`, ... |
+| `class` | the contract the bug breaks, shared by its siblings: `generator-domain`, `generator-spread`, `shrink-support`, `shrink-progress`, `shrink-termination`, `replay-isolation`, `replay-fidelity`, `replay-durability`, `verdict-return-value`, `verdict-evidence`, `verdict-discard`, `verdict-termination`, `verdict-time`, `report-message`, `report-failure-kept`, `report-replay`, `report-counterexample`, `report-survives`, `report-histogram`, `report-visibility`, `coverage-counts`, `coverage-reach`, `cli-index`, `macro-hygiene`, `visualize-run`, `visualize-origin`, `cli-run`, `report-function-names`, ... |
 | `symptom` | `wrong-result`, `soundness-false-pass`, `false-failure`, `crash`, `non-termination`, `data-loss`, `security`, ... |
 | `issue` | the GitHub issue, if there is one |
 | `cause` | the root cause, in a sentence |

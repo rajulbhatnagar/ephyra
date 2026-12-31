@@ -89,6 +89,8 @@ line names that crate; `.ephyra/coverage/<property>.html` shows files and
 lines. These counters belong to the test process. If the driver starts a
 child process or calls a server, collect coverage in that process with its
 own runtime tools before using uncovered lines to guide the generator.
+C or C++ code linked into the test binary can be covered in-process too:
+[docs/recipes/cpp.md](docs/recipes/cpp.md).
 
 If an uncalled function is missing from an integration test report, the linker may have omitted its coverage mapping. See [Coverage](API.md#coverage-in-process-no-llvm-tools) for ways to retain more mappings.
 
