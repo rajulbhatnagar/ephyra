@@ -3,7 +3,8 @@
 
 """litellm worker for the ephyra harness.
 
-Reads one JSON case per stdin line, answers one JSON line:
+Reads one request per stdin line (ephyra::worker: {"id", "seed", "deadline_ms",
+"input": {"case": ...}}) and answers one JSON line whose output is
   {"ok": true}  or  {"ok": false, "sig": "<oracle>__<kind>__<area>", "msg": "..."}
 
 A case is one logical provider response (content blocks, stop reason, usage)
@@ -14,7 +15,7 @@ plus the case itself as a model for the parts the provider docs fix exactly
 (text, tool arguments). Any exception on a well-formed provider response is
 oracle `crash`.
 
-Modes: no args = line protocol; `--repro case.json SIG` = exit 1 if the case
+Modes: no args = ephyra::worker's line protocol (through ephyra_worker.py); `--repro case.json SIG` = exit 1 if the case
 still fails with SIG, 0 if it passes (or fails differently), 2 on harness error.
 """
 import asyncio
@@ -3310,29 +3311,22 @@ def main():
             sys.exit(2)
         print(json.dumps(res, ensure_ascii=False))
         sys.exit(1 if (not res["ok"] and res["sig"] == want) else 0)
-    # the protocol owns the original stdout; anything litellm prints goes to stderr
-    out = os.fdopen(os.dup(1), "w")
-    os.dup2(2, 1)
-    sys.stdout = sys.stderr
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        msg = json.loads(line)
-        if "quit" in msg:
-            break
-        if "ping" in msg:
-            res = {"ok": True, "pong": True}
-        elif "counts" in msg:
-            res = {"ok": True, "counts": dict(COUNTS)}
-        else:
-            try:
-                res = answer(msg["case"])
-            except BaseException as e:  # harness-side bug: report, keep going
-                res = {"ok": False, "sig": "harness__error__worker", "msg": f"{type(e).__name__}: {e}"}
-        out.write(json.dumps(res) + "\n")
-        out.flush()
+    # ephyra::worker's protocol, served by ephyra_worker (`ephyra worker-shim python`): it
+    # keeps the original stdout for replies (anything litellm prints goes to stderr) and
+    # reports the litellm lines each case ran.
+    import ephyra_worker
+
+    ephyra_worker.serve(handle, targets=[litellm])
     SRV.shutdown()
+
+
+def handle(msg):
+    if "counts" in msg:
+        return {"ok": True, "counts": dict(COUNTS)}
+    try:
+        return answer(msg["case"])
+    except BaseException as e:  # harness-side bug: report, keep going
+        return {"ok": False, "sig": "harness__error__worker", "msg": f"{type(e).__name__}: {e}"}
 
 
 if __name__ == "__main__":

@@ -348,6 +348,9 @@ runs on a failure with coverage on and adds `suspects` to the report
 
 ## Worker processes (feature `worker`, Linux)
 
+One page per language, from build to traps: [docs/recipes/](docs/recipes) (C/C++
+linked in, an LLVM-instrumented child, Python, Node, Java).
+
 `ephyra::worker` drives a program in another language as a long-lived worker
 that reads one JSON request per line on stdin and writes one reply per line
 on stdout: `{"id":1,"seed":...,"deadline_ms":...,"input":...}` in,
@@ -436,9 +439,10 @@ The CLI instruments builds by default; pass `--no-instrument`, or set
 
 - `gens::vec_of`, `gens::vec_of_len`, `gens::tuple_vec`, `gens::bool_`.
 - Integer generators for `i128` or `u128`.
-- A per-test timeout, or process isolation.
+- A per-test timeout for an in-process property (a worker call has one:
+  `WorkerSpec::timeout`).
 - A public `Report::new`.
-- A driver for servers (a program that listens on a port, or daemonises), or
-  for subprocesses on macOS and Windows: `ephyra::worker` (below) drives a
-  worker process on Linux.
+- A server mode for the worker driver: `ephyra::worker` drives a program that
+  reads requests on stdin, not one that listens on a port or daemonises.
+- `ephyra::worker` on macOS or Windows, and so a Windows process-tree kill.
 - Automatic seeding from files: read them and `pool.invest(...)` them.
